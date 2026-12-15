@@ -1,0 +1,171 @@
+# KW Silero TTS Android
+
+Локальный офлайн-синтез речи **Silero v5.6 (`v5_6_ru.pt`)** на Android без Google-сервисов и без облака:
+
+- нативный голос Silero (не Piper и не системный TTS);
+- один голос (по умолчанию `xenia`, можно выбрать `aidar`, `baya`, `kseniya`, `eugene`);
+- нормализация русского текста через `ru-normalizr` (числа, даты, единицы, сокращения, телефоны, URL) с фолбэком на старый `tts_prep`;
+- озвучка **буфера обмена** по ярлыку (для Telegram, заметок и т. п.);
+- озвучка **расшаренного текста** через «Поделиться → Озвучить (Termux)»;
+- системный медиаплеер в шторке: прогресс, пауза/продолжить, стоп, кнопка на наушниках;
+- отдельный ярлык **«Стоп озвучка»**;
+- всё работает офлайн (после установки зависимостей), сеть нужна только для первоначальной установки.
+
+Проверено на: HUAWEI KLE-LX9 (Kirin, arm64), Android 12 (API 31).
+
+## Быстрый старт на новом телефоне
+
+Требования к компьютеру: Linux/macOS, `bash`, `adb`, `curl`, `unzip`, `zip`.
+
+На телефоне: включить «Для разработчиков» → «Отладка по USB», подключить USB-кабель, подтвердить доступ на экране телефона. Экран лучше разблокировать.
+
+```bash
+cd kw-silero-tts-android
+chmod +x setup.sh build-apk.sh termux/*.sh termux/*.py
+./setup.sh
+```
+
+`setup.sh` сам:
+
+1. Скачает в `.cache/`: Termux debug arm64 v0.118.3, Termux:API debug v0.54.1, модель Silero `v5_6_ru.pt` (147 664 410 байт, sha256 проверяется).
+2. Установит Termux, Termux:API и готовый APK `apk/ozvuchit-termux.apk`.
+3. Запустит Termux для распаковки bootstrap.
+4. Скопирует `termux/*` и модель в `/data/data/com.termux/files/home/tts`.
+5. Внутри Termux установит `python`, `ffmpeg`, `libopenblas`, `python-numpy`, `termux-api`, `torch==2.15.0` (community wheel), `ru-normalizr==1.3.0` и зависимости; отключит сломанное на Android C-расширение `dawg` (останется pure-Python `dawg_python`).
+6. Пропишет `allow-external-apps = true` в `~/.termux/termux.properties`, перезапустит Termux, выдаст приложению разрешение `com.termux.permission.RUN_COMMAND`, добавит Termux в whitelist батареи.
+
+Если модель уже есть локально, можно не скачивать её:
+
+```bash
+SILERO_MODEL=/path/to/v5_6_ru.pt ./setup.sh
+```
+
+Во время установки на некоторых прошивках (Huawei/Xiaomi и др.) может появиться системное окно «Установка из неизвестных источников» — нажми **«Продолжить»/«Разрешить»**.
+
+Если Termux нужной версии уже установлен с другой подписью (например, из F-Droid), `adb install` завершится ошибкой: удали старый Termux и Termux:API (`adb uninstall com.termux`, `adb uninstall com.termux.api`) и повтори `./setup.sh`. Данные Termux при этом пропадут.
+
+## Использование
+
+- **Озвучить буфер обмена**: скопируй текст (например, в Telegram), нажми на главном экране ярлык **«Озвучить буфер»** → текст прочитан, в шторке появился плеер.
+- **Поделиться текстом**: выдели текст → «Поделиться» → **«Озвучить (Termux)»** (если приложение поддерживает системную шару текста).
+- **Стоп**: кнопка «Стоп» в уведомлении/плеере, либо ярлык **«Стоп озвучка»**.
+- **Пауза/продолжить**: кнопка в шторке, системные медиа-кнопки/наушники.
+
+Пока первые ~5–10 секунд идёт загрузка модели и синтез, уведомление показывает «Подготовка…» с кнопкой «Стоп».
+
+### Ручной запуск из Termux
+
+```bash
+cd ~/tts
+
+# прочитать файл и воспроизвести (через Termux:API)
+./share-speak.sh --voice aidar < article.txt
+
+# сохранить в файл без воспроизведения
+python3 speak_share.py article.txt --voice xenia --no-play --out out.wav
+
+# проверить нормализацию без синтеза
+python3 speak_share.py --dry-run --clipboard
+
+# посмотреть лог фоновых запусков
+tail -n 30 ~/tts/speak.log
+```
+
+Ключи `speak_share.py`: `--voice aidar|baya|kseniya|xenia|eugene`, `--pause`, `--out .wav|.opus|.mp3`, `--no-play`, `--dry-run`, `--clipboard`, `--android-url` (внутренний режим плеера приложения).
+
+## Как это работает
+
+```
+Android Share / ClipboardActivity
+        │  (текст)
+        ▼
+SpeakActivity (наше приложение)
+        │  startForegroundService
+        ▼
+SpeakService (foreground, MediaSession, MediaPlayer, порт 127.0.0.1:38471)
+        │  RUN_COMMAND → Termux
+        ▼
+bash ~/tts/share-speak.sh  ← текст в stdin
+        ▼
+speak_share.py
+   tts_prep.normalize() → ru-normalizr (если установлен) → чистка
+   Silero v5_6_ru.pt (torch.package.PackageImporter) → WAV 48 кГц mono
+        │  HTTP POST http://127.0.0.1:38471/audio?gen=N
+        ▼
+SpeakService: MediaPlayer + MediaSession + MediaStyle-уведомление
+```
+
+- Приложение не читает приватные файлы Termux и наоборот: обмен идёт по loopback-HTTP (WAV ~5–15 МБ), поэтому не нужны разрешения на общую память.
+- Если Termux инициирует сам (ручной запуск из терминала), он играет через `termux-media-player` (Termux:API), без нашего плеера.
+- `ru-normalizr` подключается опционально: если пакета нет или он упал, `tts_prep` работает по-старому.
+- Тон всегда `c`, `rate`/`pitch` не используются.
+
+## Сборка APK
+
+Готовый APK уже лежит в `apk/ozvuchit-termux.apk`. Пересобрать без Android Studio/Gradle:
+
+```bash
+./build-apk.sh
+```
+
+Скрипт скачает в `.build/` Temurin JDK 17, Android build-tools 34, `android.jar` (API 31 из Sable/android-platforms), скомпилирует `android-app/src/.../*.java`, соберёт dex, подпишет `android-app/debug.keystore` и положит результат в `apk/ozvuchit-termux.apk`. Ключ `debug.keystore` лежит в проекте — не теряй его, если хочешь обновлять установленное приложение без удаления (подпись должна совпадать).
+
+После пересборки:
+
+```bash
+adb install -r --no-incremental apk/ozvuchit-termux.apk
+adb shell pm grant dev.kwtts.sharespeak com.termux.permission.RUN_COMMAND
+```
+
+## Структура проекта
+
+```
+kw-silero-tts-android/
+├── README.md
+├── CREDITS.md
+├── setup.sh                  # развёртывание на телефоне через ADB (скачивает зависимости)
+├── build-apk.sh              # сборка APK (JDK + build-tools + android.jar в .build/)
+├── apk/ozvuchit-termux.apk   # готовое приложение v1.2
+├── android-app/
+│   ├── AndroidManifest.xml
+│   ├── debug.keystore
+│   └── src/dev/kwtts/sharespeak/
+│       ├── ShareActivity.java       # ACTION_SEND text/plain → SpeakService
+│       ├── ClipboardActivity.java   # ярлык «Озвучить буфер»
+│       ├── StopActivity.java        # ярлык «Стоп озвучка»
+│       ├── SpeakBaseActivity.java   # проверка разрешения Termux
+│       └── SpeakService.java        # foreground-сервис: HTTP-приём WAV, MediaPlayer, MediaSession
+└── termux/
+    ├── install.sh            # apt/pip внутри Termux
+    ├── share-speak.sh        # stdin → speak_share.py
+    ├── speak_share.py        # синтез Silero + отправка в плеер/сохранение/play
+    ├── tts_book.py           # загрузка модели Silero, подготовка/нарезка текста (используется speak_share)
+    └── tts_prep.py           # чистка текста + ru-normalizr (опционально) + числа
+```
+
+## Зависимости и версии
+
+- Termux GitHub debug `v0.118.3` arm64-v8a (deb-сборка, `run-as` работает, что нужно для `setup.sh`).
+- Termux:API GitHub debug `v0.54.1` — **обязательно debug-сборка с GitHub**, совместимая по подписи с debug Termux; F-Droid Termux:API не встанет с GitHub Termux из-за `sharedUserId`.
+- Python из Termux `3.14.x`; `torch==2.15.0` (community wheel `cp314-android_24_arm64_v8a`); `numpy` из apt; `libopenblas`; `ffmpeg`; `ru-normalizr==1.3.0` + `pymorphy3`, `num2words`, `phonenumberslite`, `roman`, `eng-to-ipa`, `DAWG2`.
+- Модель: `v5_6_ru.pt`, 147 664 410 байт, sha256 `04cc9b1d08ce38bcaa9d02c488d80d3e6806d17f7eaa7c95982f36a3cbf50b2e`, URL `https://models.silero.ai/models/tts/ru/v5_6_ru.pt`.
+- Лицензии: см. [CREDITS.md](CREDITS.md). Silero v5_6_ru — **CC BY-NC-SA 4.0** (некоммерческое использование).
+
+## Решение проблем
+
+- **Шара/буфер не реагируют после перезагрузки или «Остановить Termux»** — открой Termux один раз; `allow-external-apps` должно быть `true` в `~/.termux/termux.properties`; приложение должно иметь разрешение `com.termux.permission.RUN_COMMAND` (`adb shell pm grant dev.kwtts.sharespeak com.termux.permission.RUN_COMMAND`).
+- **В шторке нет уведомления** — проверь, что у приложения разрешены уведомления (Android 13+ может спросить `POST_NOTIFICATIONS`), и не отключён канал «Озвучивание».
+- **`pip install torch` не находит колесо** — нужен именно Termux Python 3.14 (cp314) на arm64; проверь `python -V`, `uname -m`. В `termux/install.sh` версия зафиксирована `torch==2.15.0`; при обновлении Python/Termux колесо придётся обновить.
+- **`ru-normalizr` падает `struct.error` в `dawg`** — убери/переименуй `dawg*.so` в `site-packages` (это делает `install.sh`), будет использован pure-Python `dawg_python`.
+- **Нет звука/ошибка Termux при шаре** — смотри `~/tts/speak.log`; если Termux принудительно остановлен, открой его; при необходимости `adb shell am force-stop dev.kwtts.sharespeak` и запусти шару заново.
+- **Порт 38471 занят** — закрой приложение/сервис и запусти заново (`adb shell am force-stop dev.kwtts.sharespeak`).
+- **Долго думает перед первым звуком** — ~5–10 с на загрузку модели и синтез; для коротких фраз это нормально.
+- **Термопаста/нагрев телефона** — длинные тексты синтезируются на CPU; делай паузы или короче текст.
+
+## Ограничения
+
+- Голос один (не многоголосая разметка книги); выбор голоса — вручную `--voice`.
+- `ru-normalizr` 1.3.0 из PyPI имеет известные мелкие баги (`к одна треть`, `с сто восьмой`, чтение некоторых латинских слов/URL); исправления из C-порта `linux-tts` не портированы.
+- Модель `v5_6_ru.pt` и колесо Torch — сторонние артефакты; проверь лицензию Silero перед распространением и учитывай, что колесо собрано энтузиастом.
+- `ClipboardActivity` читает буфер только пока окно на переднем плане (ограничение Android 10+); поэтому и сделан ярлык, а не фоновый `termux-clipboard-get`.
+- Текст в шаре ограничен размером Intent (~1 МБ); длинные книги лучше запускать вручную через `share-speak.sh`/`speak_share.py`.

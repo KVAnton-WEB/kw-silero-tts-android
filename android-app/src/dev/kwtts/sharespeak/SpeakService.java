@@ -1,0 +1,444 @@
+package dev.kwtts.sharespeak;
+
+import android.app.Notification;
+import android.app.NotificationChannel;
+import android.app.NotificationManager;
+import android.app.PendingIntent;
+import android.app.Service;
+import android.content.Intent;
+import android.graphics.drawable.Icon;
+import android.media.AudioAttributes;
+import android.media.MediaMetadata;
+import android.media.MediaPlayer;
+import android.media.session.MediaSession;
+import android.media.session.PlaybackState;
+import android.os.Handler;
+import android.os.IBinder;
+import android.os.Looper;
+import android.widget.Toast;
+
+import java.io.BufferedInputStream;
+import java.io.ByteArrayOutputStream;
+import java.io.File;
+import java.io.FileOutputStream;
+import java.io.IOException;
+import java.io.OutputStream;
+import java.net.InetAddress;
+import java.net.InetSocketAddress;
+import java.net.ServerSocket;
+import java.net.Socket;
+import java.nio.charset.StandardCharsets;
+
+public class SpeakService extends Service {
+    public static final String ACTION_START = "dev.kwtts.sharespeak.START";
+    public static final String ACTION_TOGGLE = "dev.kwtts.sharespeak.TOGGLE";
+    public static final String ACTION_STOP = "dev.kwtts.sharespeak.STOP";
+    public static final String EXTRA_TEXT = "text";
+
+    private static final int PORT = 38471;
+    private static final int NOTIF_ID = 4250;
+    private static final String CHANNEL = "speak_playback";
+    private static final int REQ_TOGGLE = 1;
+    private static final int REQ_STOP = 2;
+    private static final long MAX_AUDIO = 100L * 1024 * 1024;
+
+    private final Handler main = new Handler(Looper.getMainLooper());
+    private NotificationManager nm;
+    private MediaPlayer player;
+    private MediaSession session;
+    private File currentFile;
+    private ServerSocket server;
+    private volatile boolean serverRunning = true;
+    private volatile int generation = 0;
+    private String currentText = "";
+    private boolean foreground = false;
+
+    private final Runnable progressTick = new Runnable() {
+        @Override
+        public void run() {
+            if (player != null && player.isPlaying()) {
+                updatePlayingState(PlaybackState.STATE_PLAYING);
+                main.postDelayed(this, 1000);
+            }
+        }
+    };
+
+    @Override
+    public void onCreate() {
+        super.onCreate();
+        nm = (NotificationManager) getSystemService(NOTIFICATION_SERVICE);
+        NotificationChannel ch = new NotificationChannel(
+                CHANNEL, "Озвучивание", NotificationManager.IMPORTANCE_LOW);
+        ch.setDescription("Плеер Silero TTS");
+        ch.setShowBadge(false);
+        nm.createNotificationChannel(ch);
+        startServer();
+    }
+
+    private void startServer() {
+        new Thread(() -> {
+            try {
+                server = new ServerSocket();
+                server.setReuseAddress(true);
+                server.bind(new InetSocketAddress(InetAddress.getByName("127.0.0.1"), PORT));
+                while (serverRunning) {
+                    Socket s;
+                    try {
+                        s = server.accept();
+                    } catch (IOException e) {
+                        if (!serverRunning) break;
+                        continue;
+                    }
+                    new Thread(() -> handleClient(s)).start();
+                }
+            } catch (IOException e) {
+                // порт занят или сеть недоступна — плеер не получит аудио
+            }
+        }).start();
+    }
+
+    private int parseGen(String requestLine) {
+        try {
+            String[] parts = requestLine.split(" ");
+            if (parts.length < 2) return -1;
+            String path = parts[1];
+            int q = path.indexOf("gen=");
+            if (q < 0) return -1;
+            String v = path.substring(q + 4);
+            int amp = v.indexOf('&');
+            if (amp >= 0) v = v.substring(0, amp);
+            return Integer.parseInt(v);
+        } catch (Exception e) {
+            return -1;
+        }
+    }
+
+    private void handleClient(Socket s) {
+        File tmp = null;
+        try {
+            s.setSoTimeout(60000);
+            BufferedInputStream in = new BufferedInputStream(s.getInputStream());
+            ByteArrayOutputStream head = new ByteArrayOutputStream();
+            int b;
+            int match = 0;
+            while ((b = in.read()) != -1) {
+                head.write(b);
+                if (head.size() > 32768) break;
+                if (b == '\r') {
+                    match = (match == 0 || match == 2) ? match + 1 : 1;
+                } else if (b == '\n') {
+                    match = (match == 1 || match == 3) ? match + 1 : 0;
+                } else {
+                    match = 0;
+                }
+                if (match == 4) break;
+            }
+            String header = head.toString("ISO-8859-1");
+            String[] lines = header.split("\r\n");
+            if (lines.length == 0) return;
+            int gen = parseGen(lines[0]);
+            long length = -1;
+            for (String line : lines) {
+                int c = line.indexOf(':');
+                if (c > 0 && line.substring(0, c).trim().equalsIgnoreCase("Content-Length")) {
+                    try { length = Long.parseLong(line.substring(c + 1).trim()); }
+                    catch (NumberFormatException ignored) {}
+                }
+            }
+            if (gen < 0 || length <= 0 || length > MAX_AUDIO) {
+                respond(s, "400 Bad Request");
+                return;
+            }
+            if (gen != generation) {
+                respond(s, "409 Conflict");
+                return;
+            }
+            tmp = new File(getCacheDir(), "speak_" + gen + "_" + System.nanoTime() + ".wav");
+            try (FileOutputStream out = new FileOutputStream(tmp)) {
+                byte[] buf = new byte[16384];
+                long left = length;
+                while (left > 0) {
+                    int n = in.read(buf, 0, (int) Math.min(buf.length, left));
+                    if (n < 0) break;
+                    out.write(buf, 0, n);
+                    left -= n;
+                }
+                if (left != 0) {
+                    tmp.delete();
+                    respond(s, "400 Bad Request");
+                    return;
+                }
+            }
+            respond(s, "200 OK");
+            final File done = tmp;
+            tmp = null;
+            main.post(() -> {
+                if (gen == generation) {
+                    startPlayback(done);
+                } else {
+                    done.delete();
+                }
+            });
+        } catch (Exception e) {
+            if (tmp != null) tmp.delete();
+        } finally {
+            try { s.close(); } catch (Exception ignored) {}
+        }
+    }
+
+    private void respond(Socket s, String status) {
+        try {
+            OutputStream o = s.getOutputStream();
+            o.write(("HTTP/1.1 " + status + "\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok")
+                    .getBytes(StandardCharsets.US_ASCII));
+            o.flush();
+        } catch (Exception ignored) {}
+    }
+
+    @Override
+    public int onStartCommand(Intent intent, int flags, int startId) {
+        String action = intent == null ? ACTION_START : intent.getAction();
+        if (ACTION_STOP.equals(action)) {
+            stopEverything();
+            return START_NOT_STICKY;
+        }
+        if (ACTION_TOGGLE.equals(action)) {
+            togglePlayback();
+            return START_NOT_STICKY;
+        }
+        String text = intent == null ? null : intent.getStringExtra(EXTRA_TEXT);
+        if (text == null || text.trim().isEmpty()) {
+            stopEverything();
+            return START_NOT_STICKY;
+        }
+        generation++;
+        int gen = generation;
+        currentText = text.trim();
+        releasePlayer();
+        Notification n = buildPreparingNotification();
+        if (!foreground) {
+            startForeground(NOTIF_ID, n);
+            foreground = true;
+        } else {
+            nm.notify(NOTIF_ID, n);
+        }
+        startTermux(currentText, gen);
+        return START_NOT_STICKY;
+    }
+
+    private String snippet() {
+        String s = currentText.replaceAll("\\s+", " ").trim();
+        if (s.length() > 90) s = s.substring(0, 90) + "…";
+        return s;
+    }
+
+    private PendingIntent serviceIntent(String action, int req) {
+        Intent i = new Intent(this, SpeakService.class).setAction(action);
+        return PendingIntent.getService(this, req, i,
+                PendingIntent.FLAG_UPDATE_CURRENT | PendingIntent.FLAG_IMMUTABLE);
+    }
+
+    private Notification buildPreparingNotification() {
+        Notification.Builder b = new Notification.Builder(this, CHANNEL)
+                .setSmallIcon(android.R.drawable.ic_btn_speak_now)
+                .setContentTitle("Озвучивание")
+                .setContentText("Подготовка…")
+                .setOnlyAlertOnce(true)
+                .setOngoing(true)
+                .setVisibility(Notification.VISIBILITY_PUBLIC)
+                .addAction(new Notification.Action.Builder(
+                        Icon.createWithResource(this, android.R.drawable.ic_menu_close_clear_cancel),
+                        "Стоп", serviceIntent(ACTION_STOP, REQ_STOP)).build());
+        return b.build();
+    }
+
+    private void startTermux(String text, int gen) {
+        Intent i = new Intent();
+        i.setClassName("com.termux", "com.termux.app.RunCommandService");
+        i.setAction("com.termux.RUN_COMMAND");
+        i.putExtra("com.termux.RUN_COMMAND_PATH", "/data/data/com.termux/files/usr/bin/bash");
+        i.putExtra("com.termux.RUN_COMMAND_ARGUMENTS", new String[]{
+                "/data/data/com.termux/files/home/tts/share-speak.sh",
+                "--android-url", "http://127.0.0.1:" + PORT + "/audio?gen=" + gen});
+        i.putExtra("com.termux.RUN_COMMAND_WORKDIR", "/data/data/com.termux/files/home/tts");
+        i.putExtra("com.termux.RUN_COMMAND_BACKGROUND", true);
+        i.putExtra("com.termux.RUN_COMMAND_SESSION_ACTION", "0");
+        i.putExtra("com.termux.RUN_COMMAND_STDIN", text);
+        try {
+            startService(i);
+        } catch (Exception e) {
+            Toast.makeText(getApplicationContext(),
+                    "Ошибка Termux: " + e.getMessage(), Toast.LENGTH_LONG).show();
+        }
+    }
+
+    private void startPlayback(File file) {
+        releasePlayer();
+        currentFile = file;
+        try {
+            MediaPlayer mp = new MediaPlayer();
+            mp.setAudioAttributes(new AudioAttributes.Builder()
+                    .setUsage(AudioAttributes.USAGE_MEDIA)
+                    .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH)
+                    .build());
+            mp.setDataSource(file.getAbsolutePath());
+            mp.prepare();
+            player = mp;
+            final int dur = mp.getDuration();
+            mp.setOnCompletionListener(m -> finishPlayback());
+            mp.setOnErrorListener((m, what, extra) -> { finishPlayback(); return true; });
+
+            MediaSession s = new MediaSession(this, "SpeakService");
+            session = s;
+            s.setCallback(new MediaSession.Callback() {
+                @Override public void onPlay() {
+                    if (player != null && !player.isPlaying()) {
+                        player.start();
+                        updatePlayingState(PlaybackState.STATE_PLAYING);
+                        main.postDelayed(progressTick, 1000);
+                    }
+                }
+                @Override public void onPause() {
+                    if (player != null && player.isPlaying()) {
+                        player.pause();
+                        main.removeCallbacks(progressTick);
+                        updatePlayingState(PlaybackState.STATE_PAUSED);
+                    }
+                }
+                @Override public void onStop() { finishPlayback(); }
+                @Override public void onSeekTo(long pos) {
+                    if (player != null) {
+                        player.seekTo((int) pos);
+                        updatePlayingState(player.isPlaying()
+                                ? PlaybackState.STATE_PLAYING : PlaybackState.STATE_PAUSED);
+                    }
+                }
+            });
+            s.setMetadata(new MediaMetadata.Builder()
+                    .putString(MediaMetadata.METADATA_KEY_TITLE, "Озвучивание")
+                    .putString(MediaMetadata.METADATA_KEY_ARTIST, "Silero TTS")
+                    .putLong(MediaMetadata.METADATA_KEY_DURATION, dur)
+                    .build());
+            s.setActive(true);
+            mp.start();
+            updatePlayingState(PlaybackState.STATE_PLAYING);
+            main.postDelayed(progressTick, 1000);
+        } catch (Exception e) {
+            if (file.exists()) file.delete();
+            releasePlayer();
+            foreground = false;
+            stopForeground(true);
+            nm.cancel(NOTIF_ID);
+            stopSelf();
+        }
+    }
+
+    private void updatePlayingState(int state) {
+        if (player == null || session == null) return;
+        int pos = 0, dur = 0;
+        try {
+            pos = player.getCurrentPosition();
+            dur = player.getDuration();
+        } catch (Exception ignored) {}
+        PlaybackState.Builder pb = new PlaybackState.Builder()
+                .setActions(PlaybackState.ACTION_PLAY | PlaybackState.ACTION_PAUSE
+                        | PlaybackState.ACTION_PLAY_PAUSE | PlaybackState.ACTION_STOP
+                        | PlaybackState.ACTION_SEEK_TO)
+                .setState(state, pos, state == PlaybackState.STATE_PLAYING ? 1.0f : 0.0f);
+        session.setPlaybackState(pb.build());
+
+        boolean playing = state == PlaybackState.STATE_PLAYING;
+        PendingIntent toggle = serviceIntent(ACTION_TOGGLE, REQ_TOGGLE);
+        PendingIntent stop = serviceIntent(ACTION_STOP, REQ_STOP);
+        Notification.Builder b = new Notification.Builder(this, CHANNEL)
+                .setSmallIcon(android.R.drawable.ic_btn_speak_now)
+                .setContentTitle("Озвучивание")
+                .setContentText(snippet())
+                .setOnlyAlertOnce(true)
+                .setOngoing(true)
+                .setVisibility(Notification.VISIBILITY_PUBLIC)
+                .setDeleteIntent(stop)
+                .addAction(new Notification.Action.Builder(
+                        Icon.createWithResource(this, playing
+                                ? android.R.drawable.ic_media_pause
+                                : android.R.drawable.ic_media_play),
+                        playing ? "Пауза" : "Продолжить", toggle).build())
+                .addAction(new Notification.Action.Builder(
+                        Icon.createWithResource(this, android.R.drawable.ic_menu_close_clear_cancel),
+                        "Стоп", stop).build())
+                .setStyle(new Notification.MediaStyle()
+                        .setMediaSession(session.getSessionToken())
+                        .setShowActionsInCompactView(0, 1));
+        if (dur > 0) {
+            b.setProgress(dur, pos, false);
+        }
+        Notification n = b.build();
+        if (!foreground) {
+            startForeground(NOTIF_ID, n);
+            foreground = true;
+        } else {
+            nm.notify(NOTIF_ID, n);
+        }
+    }
+
+    private void togglePlayback() {
+        if (player == null) return;
+        if (player.isPlaying()) {
+            player.pause();
+            main.removeCallbacks(progressTick);
+            updatePlayingState(PlaybackState.STATE_PAUSED);
+        } else {
+            player.start();
+            updatePlayingState(PlaybackState.STATE_PLAYING);
+            main.postDelayed(progressTick, 1000);
+        }
+    }
+
+    private void releasePlayer() {
+        main.removeCallbacks(progressTick);
+        if (player != null) {
+            try { player.stop(); } catch (Exception ignored) {}
+            try { player.release(); } catch (Exception ignored) {}
+            player = null;
+        }
+        if (currentFile != null) {
+            currentFile.delete();
+            currentFile = null;
+        }
+        if (session != null) {
+            try { session.setActive(false); } catch (Exception ignored) {}
+            try { session.release(); } catch (Exception ignored) {}
+            session = null;
+        }
+    }
+
+    private void finishPlayback() {
+        releasePlayer();
+        foreground = false;
+        stopForeground(true);
+        nm.cancel(NOTIF_ID);
+        stopSelf();
+    }
+
+    private void stopEverything() {
+        generation++;
+        releasePlayer();
+        foreground = false;
+        stopForeground(true);
+        nm.cancel(NOTIF_ID);
+        stopSelf();
+    }
+
+    @Override
+    public void onDestroy() {
+        serverRunning = false;
+        try { if (server != null) server.close(); } catch (Exception ignored) {}
+        releasePlayer();
+        super.onDestroy();
+    }
+
+    @Override
+    public IBinder onBind(Intent intent) {
+        return null;
+    }
+}
