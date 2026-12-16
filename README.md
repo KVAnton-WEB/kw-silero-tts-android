@@ -125,7 +125,7 @@ kw-silero-tts-android/
 ├── CREDITS.md
 ├── setup.sh                  # развёртывание на телефоне через ADB (скачивает зависимости)
 ├── build-apk.sh              # сборка APK (JDK + build-tools + android.jar в .build/)
-├── apk/ozvuchit-termux.apk   # готовое приложение v1.2
+├── apk/ozvuchit-termux.apk   # готовое приложение v1.3
 ├── android-app/
 │   ├── AndroidManifest.xml
 │   ├── debug.keystore

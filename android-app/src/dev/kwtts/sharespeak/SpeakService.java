@@ -15,6 +15,7 @@ import android.media.session.PlaybackState;
 import android.os.Handler;
 import android.os.IBinder;
 import android.os.Looper;
+import android.util.Log;
 import android.widget.Toast;
 
 import java.io.BufferedInputStream;
@@ -35,6 +36,7 @@ public class SpeakService extends Service {
     public static final String ACTION_STOP = "dev.kwtts.sharespeak.STOP";
     public static final String EXTRA_TEXT = "text";
 
+    private static final String TAG = "SpeakService";
     private static final int PORT = 38471;
     private static final int NOTIF_ID = 4250;
     private static final String CHANNEL = "speak_playback";
@@ -48,6 +50,7 @@ public class SpeakService extends Service {
     private MediaSession session;
     private File currentFile;
     private ServerSocket server;
+    private int port = PORT;
     private volatile boolean serverRunning = true;
     private volatile int generation = 0;
     private String currentText = "";
@@ -76,23 +79,35 @@ public class SpeakService extends Service {
     }
 
     private void startServer() {
-        new Thread(() -> {
+        // Биндим сокет синхронно в onCreate: если сервис успеют остановить до старта
+        // фонового потока, не останется «висящего» LISTEN-сокета без accept-цикла.
+        try {
+            server = new ServerSocket();
+            server.setReuseAddress(true);
+            server.bind(new InetSocketAddress(InetAddress.getByName("127.0.0.1"), PORT));
+            port = PORT;
+        } catch (IOException e) {
+            Log.w(TAG, "bind " + PORT + " failed, using ephemeral port", e);
             try {
-                server = new ServerSocket();
-                server.setReuseAddress(true);
-                server.bind(new InetSocketAddress(InetAddress.getByName("127.0.0.1"), PORT));
-                while (serverRunning) {
-                    Socket s;
-                    try {
-                        s = server.accept();
-                    } catch (IOException e) {
-                        if (!serverRunning) break;
-                        continue;
-                    }
-                    new Thread(() -> handleClient(s)).start();
+                server = new ServerSocket(0, 50, InetAddress.getByName("127.0.0.1"));
+                port = server.getLocalPort();
+            } catch (IOException e2) {
+                Log.e(TAG, "server bind failed", e2);
+                server = null;
+                return;
+            }
+        }
+        final ServerSocket srv = server;
+        new Thread(() -> {
+            while (serverRunning) {
+                Socket s;
+                try {
+                    s = srv.accept();
+                } catch (IOException e) {
+                    if (!serverRunning) break;
+                    continue;
                 }
-            } catch (IOException e) {
-                // порт занят или сеть недоступна — плеер не получит аудио
+                new Thread(() -> handleClient(s)).start();
             }
         }).start();
     }
@@ -259,7 +274,7 @@ public class SpeakService extends Service {
         i.putExtra("com.termux.RUN_COMMAND_PATH", "/data/data/com.termux/files/usr/bin/bash");
         i.putExtra("com.termux.RUN_COMMAND_ARGUMENTS", new String[]{
                 "/data/data/com.termux/files/home/tts/share-speak.sh",
-                "--android-url", "http://127.0.0.1:" + PORT + "/audio?gen=" + gen});
+                "--android-url", "http://127.0.0.1:" + port + "/audio?gen=" + gen});
         i.putExtra("com.termux.RUN_COMMAND_WORKDIR", "/data/data/com.termux/files/home/tts");
         i.putExtra("com.termux.RUN_COMMAND_BACKGROUND", true);
         i.putExtra("com.termux.RUN_COMMAND_SESSION_ACTION", "0");

@@ -160,7 +160,7 @@ def main():
                     data = f.read()
                 req = urllib.request.Request(args.android_url, data=data,
                                              headers={"Content-Type": "audio/wav"})
-                with urllib.request.urlopen(req, timeout=60) as r:
+                with urllib.request.urlopen(req, timeout=120) as r:
                     r.read()
             except Exception as e:
                 print(f"android-url: {e}", file=sys.stderr)
