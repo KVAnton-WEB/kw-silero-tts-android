@@ -146,22 +146,52 @@ def int_words(n, feminine=False):
         th, rest = divmod(n, 1000)
         out = int_words(th, feminine=True) + " " + plural(th, "тысяча", "тысячи", "тысяч")
         return out + (" " + int_words(rest, feminine) if rest else "")
-    return str(n)
+    if n < 1000000000:
+        mi, rest = divmod(n, 1000000)
+        out = int_words(mi) + " " + plural(mi, "миллион", "миллиона", "миллионов")
+        return out + (" " + int_words(rest, feminine) if rest else "")
+    if n < 1000000000000:
+        bi, rest = divmod(n, 1000000000)
+        out = int_words(bi) + " " + plural(bi, "миллиард", "миллиарда", "миллиардов")
+        return out + (" " + int_words(rest, feminine) if rest else "")
+    return " ".join(_DIGIT[d] for d in str(n))
 
 
 def ord_words(n, feminine=False):
     """Порядковое: 22 -> "двадцать второй", 122 -> "сто двадцать второй"."""
+    if n == 0:
+        return "нулевая" if feminine else "нулевой"
     if n < 20:
         return (_ORD_F if feminine else _ORD_M)[n]
     if n < 100:
         t = (n // 10) * 10
         rest = n % 10
-        head = _ORD_TENS[t]
-        return head + (" " + (_ORD_F if feminine else _ORD_M)[rest] if rest else "")
-    h = (n // 100) * 100
-    rest = n % 100
-    head = _ORD_HUN[h]
-    return head + (" " + ord_words(rest, feminine) if rest else "")
+        if not rest:
+            return _ORD_TENS[t]
+        return int_words(t) + " " + (_ORD_F if feminine else _ORD_M)[rest]
+    if n < 1000:
+        h = (n // 100) * 100
+        rest = n % 100
+        if not rest:
+            return _ORD_HUN[h]
+        return int_words(h) + " " + ord_words(rest, feminine)
+    return str(n)
+
+
+def _frac_words(whole, frac, unit=""):
+    scale = {
+        1: ("десятая", "десятых", "десятых"),
+        2: ("сотая", "сотых", "сотых"),
+        3: ("тысячная", "тысячных", "тысячных"),
+    }[len(frac)]
+    value = int(frac)
+    out = "%s %s %s %s" % (
+        int_words(whole, feminine=True),
+        plural(whole, "целая", "целых", "целых"),
+        int_words(value, feminine=True),
+        plural(value, *scale),
+    )
+    return out + (" " + unit if unit else "")
 
 
 _BIBLE = sorted(set(
@@ -178,10 +208,13 @@ _PCT_RE = re.compile(r"(?<![\w.])(\d+)\s?%")
 _MONEY_RE = re.compile(r"(?<![\w.])(\d+(?:\s\d{3})*)\s?(руб(?:\.|л(?:ей|я|ь))?|₽|р\.)")
 _UNIT_DEC_RE = re.compile(r"(?<![\w.])(\d+)[.,](\d{1,3})\s?(см|мм|км|кг|г|л|мл|тыс|шт)")
 _DEC_RE = re.compile(r"(?<![\w.])(\d+)[.,](\d+)(?![\w.])")
-_ORD_RE = re.compile(r"(\d{1,3})-(\w{1,3})\b")
+_ORD_RE = re.compile(r"(?<!\d)(\d{1,3})-(\w{1,3})\b")
 _NUM_SIGN_RE = re.compile(r"№\s?(\d+)")
-_INT_RE = re.compile(r"(?<![\w.,])(\d{1,7})(?:\s?(\d{3}))?(?![\w.,])")
-_ROMAN_RE = re.compile(r"(?<![\w])([IVXLCDM]{1,7})(?![\w])")
+_INT_RE = re.compile(r"(?<![\w.,])(\d{1,3}(?:[ ]\d{3})+|\d+)(?![\w.,])")
+_ROMAN_RE = re.compile(
+    r"\b(глава|том|часть|книга|век|столетие|тысячелетие|роман|эпизод)\s+([IVXLCDM]{1,7})\b",
+    re.IGNORECASE,
+)
 _ALNUM_RE = re.compile(r"(?<![A-Za-z0-9])([A-Z]{1,4})(\d{1,3})(?![A-Za-z0-9])")
 _LATIN_RE = re.compile(r"(?<![A-Za-z0-9])([A-Z]{2,4})(?![A-Za-z0-9])")
 _DIGIT = {"0": "ноль", "1": "один", "2": "два", "3": "три", "4": "четыре",
@@ -213,10 +246,14 @@ def _normalize_chunk(text, spell_latin=False):
     def time(m):
         h, mi = int(m.group(1)), int(m.group(2))
         return ("%s %s %s %s" % (int_words(h), plural(h, "час", "часа", "часов"),
-                                  int_words(mi), plural(mi, "минута", "минуты", "минут")))
+                                  int_words(mi, feminine=True),
+                                  plural(mi, "минута", "минуты", "минут")))
     text = _TIME_RE.sub(time, text)
 
-    text = _PCT_RE.sub(lambda m: int_words(int(m.group(1))) + " процентов", text)
+    def pct(m):
+        n = int(m.group(1))
+        return int_words(n) + " " + plural(n, "процент", "процента", "процентов")
+    text = _PCT_RE.sub(pct, text)
 
     def money(m):
         n = int(re.sub(r"\s", "", m.group(1)))
@@ -224,12 +261,7 @@ def _normalize_chunk(text, spell_latin=False):
     text = _MONEY_RE.sub(money, text)
 
     def unitdec(m):
-        whole, frac, u = int(m.group(1)), m.group(2), m.group(3)
-        if len(frac) == 2:
-            return ("%s %s %s сотых %s" % (int_words(whole, feminine=True),
-                                           plural(whole, "целая", "целых", "целых"),
-                                           int_words(int(frac)), u))
-        return "%s целых %s тысячных %s" % (int_words(whole), int_words(int(frac)), u)
+        return _frac_words(int(m.group(1)), m.group(2), m.group(3))
     text = _UNIT_DEC_RE.sub(unitdec, text)
 
     text = _NUM_SIGN_RE.sub(lambda m: "номер " + int_words(int(m.group(1))), text)
@@ -244,26 +276,24 @@ def _normalize_chunk(text, spell_latin=False):
     text = _ORD_RE.sub(ordn, text)
 
     def dec(m):
-        whole, frac = int(m.group(1)), m.group(2)
-        return ("%s %s %s сотых" % (int_words(whole, feminine=True),
-                                    plural(whole, "целая", "целых", "целых"),
-                                    int_words(int(frac))))
+        frac = m.group(2)
+        if len(frac) > 3:
+            return m.group(0)
+        return _frac_words(int(m.group(1)), frac)
     text = _DEC_RE.sub(dec, text)
 
     def integer(m):
-        if m.group(2):
-            return int_words(int(m.group(1) + m.group(2)))
-        return int_words(int(m.group(1)))
+        return int_words(int(m.group(1).replace(" ", "")))
     text = _INT_RE.sub(integer, text)
 
     def roman(m):
         vals = {"I": 1, "V": 5, "X": 10, "L": 50, "C": 100, "D": 500, "M": 1000}
         total, prev = 0, 0
-        for ch in reversed(m.group(1)):
+        for ch in reversed(m.group(2)):
             v = vals.get(ch, 0)
             total += -v if v < prev else v
             prev = max(prev, v)
-        return int_words(total)
+        return m.group(1) + " " + int_words(total)
     text = _ROMAN_RE.sub(roman, text)
 
     def alnum(m):
@@ -292,32 +322,3 @@ def normalize(text, spell_latin=False):
     return "".join(
         p if p.startswith("<") else _normalize_chunk(_rn_normalize(_strip_latin_accents(p)), spell_latin)
         for p in parts)
-
-
-# ---------- SSML (Silero v5) ----------
-
-# тон -> пауза в конце абзаца (rate/pitch не задаём).
-TONE_PAUSE = {
-    "c": 0.7,
-    "t": 0.8,
-    "a": 0.45,
-    "s": 0.9,
-    "u": 0.5,
-}
-
-
-def speak(text, tone="c", pause=None):
-    """Один абзац -> готовый SSML для Silero v5 (корневой <speak> обязателен)."""
-    p = TONE_PAUSE.get(tone, TONE_PAUSE["c"])
-    if pause is not None:
-        p = pause
-    body = normalize(text)
-    return '<speak>%s<break time="%ss"/></speak>' % (body, p)
-
-
-def speak_chapter(paragraphs, tones):
-    """Глава целиком: один <speak>, абзацы разделены <p> (пауза x-strong)."""
-    if len(paragraphs) != len(tones):
-        raise ValueError("paragraphs и tones разной длины")
-    parts = [normalize(text) for text in paragraphs]
-    return "<speak>%s</speak>" % "<p>".join(parts)

@@ -18,10 +18,26 @@ apt-get -o Dpkg::Options::=--force-confdef \
         install -y python python-pip ffmpeg libopenblas python-numpy termux-api
 
 echo "[2/4] PyTorch 2.15.0 (community wheel для Termux Android arm64)"
-# ВАЖНО: с этого стороннего индекса берём только torch и без зависимостей.
-pip install --disable-pip-version-check --no-cache-dir \
-    --index-url https://nsyhykui.github.io/python_wheels_for_termux/simple/ \
-    --no-deps 'torch==2.15.0'
+TORCH_URL="https://github.com/nsyhykui/python_wheels_for_termux/releases/download/wheels-torch/torch-2.15.0-cp314-cp314-android_24_arm64_v8a.whl"
+TORCH_SHA="3e64e7d6a5ae83aeba40e6b53ce52af76fc27bfc197b7873258c0c6ae3aba8b3"
+TORCH_WHEEL="$PIP_CACHE_DIR/torch-2.15.0-cp314-cp314-android_24_arm64_v8a.whl"
+if [ ! -f "$TORCH_WHEEL" ] || [ "$(sha256sum "$TORCH_WHEEL" | awk '{print $1}')" != "$TORCH_SHA" ]; then
+    rm -f "$TORCH_WHEEL.part"
+    python - "$TORCH_URL" "$TORCH_WHEEL.part" <<'PY'
+import sys
+import urllib.request
+
+urllib.request.urlretrieve(sys.argv[1], sys.argv[2])
+PY
+    ACTUAL="$(sha256sum "$TORCH_WHEEL.part" | awk '{print $1}')"
+    if [ "$ACTUAL" != "$TORCH_SHA" ]; then
+        rm -f "$TORCH_WHEEL.part"
+        echo "ОШИБКА: sha256 torch: ожидался $TORCH_SHA, получен $ACTUAL" >&2
+        exit 1
+    fi
+    mv "$TORCH_WHEEL.part" "$TORCH_WHEEL"
+fi
+pip install --disable-pip-version-check --no-cache-dir --no-deps "$TORCH_WHEEL"
 
 echo "[3/4] Python-зависимости и ru-normalizr"
 pip install --disable-pip-version-check --no-cache-dir \

@@ -9,7 +9,9 @@ CACHE="$ROOT/.cache"
 mkdir -p "$CACHE"
 
 TERMUX_URL="https://github.com/termux/termux-app/releases/download/v0.118.3/termux-app_v0.118.3%2Bgithub-debug_arm64-v8a.apk"
+TERMUX_SHA="72fdb596045116bf5ba1b5bdf5b26fddb9acc0bd074ad9f2da9eb0ae85e83a4e"
 TERMUX_API_URL="https://github.com/termux/termux-api/releases/download/v0.54.1/termux-api-app_v0.54.1%2Bgithub.debug.apk"
+TERMUX_API_SHA="9e94ee452f9483ac80bfce2556b54645255a3809455ca044dc98221003be452e"
 MODEL_URL="https://models.silero.ai/models/tts/ru/v5_6_ru.pt"
 MODEL_SHA="04cc9b1d08ce38bcaa9d02c488d80d3e6806d17f7eaa7c95982f36a3cbf50b2e"
 TERMUX_HOME="/data/data/com.termux/files/home"
@@ -17,11 +19,31 @@ TERMUX_HOME="/data/data/com.termux/files/home"
 die() { echo "ОШИБКА: $*" >&2; exit 1; }
 step() { echo; echo "=== $* ==="; }
 
+hash_file() {
+    if command -v sha256sum >/dev/null 2>&1; then
+        sha256sum "$1" | awk '{print $1}'
+    else
+        shasum -a 256 "$1" | awk '{print $1}'
+    fi
+}
+
 fetch() {
-    local url="$1" out="$2"
-    if [ -s "$out" ]; then return 0; fi
+    local url="$1" out="$2" sha="${3:-}"
+    if [ -s "$out" ]; then
+        if [ -z "$sha" ] || [ "$(hash_file "$out")" = "$sha" ]; then return 0; fi
+        echo "Кэш не совпал по sha256, качаю заново: $(basename "$out")"
+        rm -f "$out"
+    fi
     echo "Скачиваю $(basename "$out") ..."
     curl -L --fail --retry 3 --progress-bar -o "$out.part" "$url"
+    if [ -n "$sha" ]; then
+        local actual
+        actual="$(hash_file "$out.part")"
+        if [ "$actual" != "$sha" ]; then
+            rm -f "$out.part"
+            die "sha256 $(basename "$out"): ожидался $sha, получен $actual"
+        fi
+    fi
     mv "$out.part" "$out"
 }
 
@@ -35,19 +57,19 @@ $ADB get-state >/dev/null 2>&1 || die "Android-устройство не най�
 [ -f "$ROOT/termux/install.sh" ] || die "нет termux/install.sh"
 
 step "1/7 Скачиваю Termux, Termux:API и модель"
-fetch "$TERMUX_URL" "$CACHE/termux.apk"
-fetch "$TERMUX_API_URL" "$CACHE/termux-api.apk"
+fetch "$TERMUX_URL" "$CACHE/termux.apk" "$TERMUX_SHA"
+fetch "$TERMUX_API_URL" "$CACHE/termux-api.apk" "$TERMUX_API_SHA"
 
 if [ -n "${SILERO_MODEL:-}" ]; then
     MODEL="$SILERO_MODEL"
 elif [ -f "$ROOT/model/v5_6_ru.pt" ]; then
     MODEL="$ROOT/model/v5_6_ru.pt"
 else
-    fetch "$MODEL_URL" "$CACHE/v5_6_ru.pt"
+    fetch "$MODEL_URL" "$CACHE/v5_6_ru.pt" "$MODEL_SHA"
     MODEL="$CACHE/v5_6_ru.pt"
 fi
 [ -f "$MODEL" ] || die "модель Silero не найдена: $MODEL"
-MODEL_ACTUAL="$(sha256sum "$MODEL" | awk '{print $1}')"
+MODEL_ACTUAL="$(hash_file "$MODEL")"
 [ "$MODEL_ACTUAL" = "$MODEL_SHA" ] || die "sha256 модели не совпадает с ожидаемым $MODEL_SHA (получен $MODEL_ACTUAL)"
 
 step "2/7 Устанавливаю APK (на телефоне при необходимости подтверди установку из неизвестного источника)"

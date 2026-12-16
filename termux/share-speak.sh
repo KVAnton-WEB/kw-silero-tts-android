@@ -9,7 +9,15 @@ export LD_LIBRARY_PATH="$PREFIX/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
 export TMPDIR="${TMPDIR:-$PREFIX/tmp}"
 DIR="$(cd "$(dirname "$0")" && pwd)"
 TMP="$(mktemp -t speak.XXXXXX.txt)"
-trap 'rm -f "$TMP"' EXIT
+PIDFILE="$DIR/.speak.pid"
+child=""
+cleanup() {
+    rm -f "$TMP"
+    if [ -n "$child" ] && [ "$(cat "$PIDFILE" 2>/dev/null || true)" = "$child" ]; then
+        rm -f "$PIDFILE"
+    fi
+}
+trap cleanup EXIT
 
 if [ ! -t 0 ]; then
     cat > "$TMP"
@@ -25,8 +33,20 @@ if [ ! -t 1 ]; then
     echo "=== $(date '+%F %T') ==="
 fi
 
-if [ -s "$TMP" ]; then
-    python3 "$DIR/speak_share.py" "$TMP" "$@"
-else
-    python3 "$DIR/speak_share.py" "$@"
+if [ -f "$PIDFILE" ]; then
+    old="$(cat "$PIDFILE" 2>/dev/null || true)"
+    case "$old" in
+        ''|*[!0-9]*) ;;
+        *) if grep -qa speak_share.py "/proc/$old/cmdline" 2>/dev/null; then
+               kill "$old" 2>/dev/null || true
+           fi ;;
+    esac
 fi
+if [ -s "$TMP" ]; then
+    python3 "$DIR/speak_share.py" "$TMP" "$@" &
+else
+    python3 "$DIR/speak_share.py" "$@" &
+fi
+child=$!
+echo "$child" > "$PIDFILE"
+wait "$child"

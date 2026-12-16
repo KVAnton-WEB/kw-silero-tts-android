@@ -15,7 +15,7 @@
 
 ## Быстрый старт на новом телефоне
 
-Требования к компьютеру: Linux/macOS, `bash`, `adb`, `curl`, `unzip`, `zip`.
+Требования к компьютеру: Linux/macOS, `bash`, `adb`, `curl`, `unzip`, `zip`, `sha256sum` (или `shasum` на macOS).
 
 На телефоне: включить «Для разработчиков» → «Отладка по USB», подключить USB-кабель, подтвердить доступ на экране телефона. Экран лучше разблокировать.
 
@@ -27,7 +27,7 @@ chmod +x setup.sh build-apk.sh termux/*.sh termux/*.py
 
 `setup.sh` сам:
 
-1. Скачает в `.cache/`: Termux debug arm64 v0.118.3, Termux:API debug v0.54.1, модель Silero `v5_6_ru.pt` (147 664 410 байт, sha256 проверяется).
+1. Скачает в `.cache/`: Termux debug arm64 v0.118.3, Termux:API debug v0.54.1, модель Silero `v5_6_ru.pt` (147 664 410 байт); sha256 проверяется у всех скачанных файлов.
 2. Установит Termux, Termux:API и готовый APK `apk/ozvuchit-termux.apk`.
 3. Запустит Termux для распаковки bootstrap.
 4. Скопирует `termux/*` и модель в `/data/data/com.termux/files/home/tts`.

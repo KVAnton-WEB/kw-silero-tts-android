@@ -3,6 +3,7 @@
 import argparse
 import os
 import shutil
+import signal
 import subprocess
 import sys
 import tempfile
@@ -81,6 +82,13 @@ def encode(src_wav, dst, fmt):
     os.replace(tmp, dst)
 
 
+def post_status(audio_url, endpoint, timeout=5):
+    url = audio_url.replace("/audio?", "/" + endpoint + "?", 1)
+    req = urllib.request.Request(url, data=b"", method="POST")
+    with urllib.request.urlopen(req, timeout=timeout) as r:
+        r.read()
+
+
 def play_wav(path, duration):
     if not shutil.which("termux-media-player"):
         sys.exit("нет termux-media-player: установи Termux:API")
@@ -102,6 +110,10 @@ def play_wav(path, duration):
 
 
 def main():
+    def stop(signum, frame):
+        raise SystemExit(143)
+
+    signal.signal(signal.SIGTERM, stop)
     ap = argparse.ArgumentParser(description="Silero v5 TTS (Termux, один голос)")
     ap.add_argument("file", nargs="?", help="txt-файл с текстом")
     ap.add_argument("--clipboard", action="store_true", help="взять текст из буфера (Termux:API)")
@@ -145,6 +157,12 @@ def main():
     if wake and need_wake:
         subprocess.run([wake], check=False, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
 
+    if args.android_url:
+        try:
+            post_status(args.android_url, "alive")
+        except Exception:
+            pass
+
     fd, tmp_wav = tempfile.mkstemp(prefix=".speak_", suffix=".wav", dir=HERE)
     os.close(fd)
     try:
@@ -167,8 +185,15 @@ def main():
                 return
         elif not args.no_play:
             play_wav(tmp_wav, duration)
-    except Exception as e:
+    except BaseException as e:
+        if isinstance(e, SystemExit) and e.code == 143:
+            raise
         notify(f"TTS ошибка: {e}")
+        if args.android_url:
+            try:
+                post_status(args.android_url, "error")
+            except Exception:
+                pass
         raise
     finally:
         if os.path.exists(tmp_wav):

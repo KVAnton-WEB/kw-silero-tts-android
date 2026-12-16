@@ -29,6 +29,8 @@ import java.net.InetSocketAddress;
 import java.net.ServerSocket;
 import java.net.Socket;
 import java.nio.charset.StandardCharsets;
+import java.security.SecureRandom;
+import java.util.concurrent.Semaphore;
 
 public class SpeakService extends Service {
     public static final String ACTION_START = "dev.kwtts.sharespeak.START";
@@ -53,6 +55,9 @@ public class SpeakService extends Service {
     private int port = PORT;
     private volatile boolean serverRunning = true;
     private volatile int generation = 0;
+    private volatile String token = "";
+    private volatile int serverContactGen = -1;
+    private final Semaphore clientSlots = new Semaphore(4);
     private String currentText = "";
     private boolean foreground = false;
 
@@ -75,6 +80,8 @@ public class SpeakService extends Service {
         ch.setDescription("Плеер Silero TTS");
         ch.setShowBadge(false);
         nm.createNotificationChannel(ch);
+        SecureRandom rnd = new SecureRandom();
+        token = Long.toHexString(rnd.nextLong()) + Long.toHexString(rnd.nextLong());
         startServer();
     }
 
@@ -107,22 +114,36 @@ public class SpeakService extends Service {
                     if (!serverRunning) break;
                     continue;
                 }
-                new Thread(() -> handleClient(s)).start();
+                if (!clientSlots.tryAcquire()) {
+                    try { s.close(); } catch (Exception ignored) {}
+                    continue;
+                }
+                new Thread(() -> {
+                    try { handleClient(s); } finally { clientSlots.release(); }
+                }).start();
             }
         }).start();
     }
 
-    private int parseGen(String requestLine) {
+    private String param(String requestLine, String name) {
         try {
             String[] parts = requestLine.split(" ");
-            if (parts.length < 2) return -1;
-            String path = parts[1];
-            int q = path.indexOf("gen=");
-            if (q < 0) return -1;
-            String v = path.substring(q + 4);
-            int amp = v.indexOf('&');
-            if (amp >= 0) v = v.substring(0, amp);
-            return Integer.parseInt(v);
+            if (parts.length < 2) return null;
+            String target = parts[1];
+            int q = target.indexOf('?');
+            if (q < 0) return null;
+            for (String kv : target.substring(q + 1).split("&")) {
+                int eq = kv.indexOf('=');
+                if (eq > 0 && kv.substring(0, eq).equals(name)) return kv.substring(eq + 1);
+            }
+        } catch (Exception ignored) {}
+        return null;
+    }
+
+    private int parseGen(String requestLine) {
+        try {
+            String v = param(requestLine, "gen");
+            return v == null ? -1 : Integer.parseInt(v);
         } catch (Exception e) {
             return -1;
         }
@@ -151,7 +172,41 @@ public class SpeakService extends Service {
             String header = head.toString("ISO-8859-1");
             String[] lines = header.split("\r\n");
             if (lines.length == 0) return;
+            String[] reqParts = lines[0].split(" ");
+            String method = reqParts.length > 0 ? reqParts[0] : "";
+            String target = reqParts.length > 1 ? reqParts[1] : "";
             int gen = parseGen(lines[0]);
+            if (gen < 0 || !token.equals(param(lines[0], "token"))) {
+                respond(s, "400 Bad Request");
+                return;
+            }
+            if (target.startsWith("/alive") || target.startsWith("/error")) {
+                if (!"POST".equals(method)) {
+                    respond(s, "400 Bad Request");
+                    return;
+                }
+                if (gen != generation) {
+                    respond(s, "409 Conflict");
+                    return;
+                }
+                final int g = gen;
+                if (target.startsWith("/error")) {
+                    main.post(() -> {
+                        if (g == generation) {
+                            Toast.makeText(getApplicationContext(), "Ошибка синтеза", Toast.LENGTH_SHORT).show();
+                            stopEverything();
+                        }
+                    });
+                } else {
+                    main.post(() -> { if (g == generation) serverContactGen = g; });
+                }
+                respond(s, "200 OK");
+                return;
+            }
+            if (!"POST".equals(method) || !target.startsWith("/audio?")) {
+                respond(s, "404 Not Found");
+                return;
+            }
             long length = -1;
             for (String line : lines) {
                 int c = line.indexOf(':');
@@ -160,7 +215,7 @@ public class SpeakService extends Service {
                     catch (NumberFormatException ignored) {}
                 }
             }
-            if (gen < 0 || length <= 0 || length > MAX_AUDIO) {
+            if (length <= 0 || length > MAX_AUDIO) {
                 respond(s, "400 Bad Request");
                 return;
             }
@@ -168,6 +223,8 @@ public class SpeakService extends Service {
                 respond(s, "409 Conflict");
                 return;
             }
+            final int g = gen;
+            main.post(() -> { if (g == generation) serverContactGen = g; });
             tmp = new File(getCacheDir(), "speak_" + gen + "_" + System.nanoTime() + ".wav");
             try (FileOutputStream out = new FileOutputStream(tmp)) {
                 byte[] buf = new byte[16384];
@@ -237,6 +294,14 @@ public class SpeakService extends Service {
         } else {
             nm.notify(NOTIF_ID, n);
         }
+        serverContactGen = -1;
+        final int watchGen = gen;
+        main.postDelayed(() -> {
+            if (watchGen == generation && serverContactGen != watchGen) {
+                Toast.makeText(getApplicationContext(), "Termux не ответил", Toast.LENGTH_LONG).show();
+                stopEverything();
+            }
+        }, 20000);
         startTermux(currentText, gen);
         return START_NOT_STICKY;
     }
@@ -260,7 +325,7 @@ public class SpeakService extends Service {
                 .setContentText("Подготовка…")
                 .setOnlyAlertOnce(true)
                 .setOngoing(true)
-                .setVisibility(Notification.VISIBILITY_PUBLIC)
+                .setVisibility(Notification.VISIBILITY_PRIVATE)
                 .addAction(new Notification.Action.Builder(
                         Icon.createWithResource(this, android.R.drawable.ic_menu_close_clear_cancel),
                         "Стоп", serviceIntent(ACTION_STOP, REQ_STOP)).build());
@@ -274,7 +339,7 @@ public class SpeakService extends Service {
         i.putExtra("com.termux.RUN_COMMAND_PATH", "/data/data/com.termux/files/usr/bin/bash");
         i.putExtra("com.termux.RUN_COMMAND_ARGUMENTS", new String[]{
                 "/data/data/com.termux/files/home/tts/share-speak.sh",
-                "--android-url", "http://127.0.0.1:" + port + "/audio?gen=" + gen});
+                "--android-url", "http://127.0.0.1:" + port + "/audio?gen=" + gen + "&token=" + token});
         i.putExtra("com.termux.RUN_COMMAND_WORKDIR", "/data/data/com.termux/files/home/tts");
         i.putExtra("com.termux.RUN_COMMAND_BACKGROUND", true);
         i.putExtra("com.termux.RUN_COMMAND_SESSION_ACTION", "0");
@@ -284,6 +349,7 @@ public class SpeakService extends Service {
         } catch (Exception e) {
             Toast.makeText(getApplicationContext(),
                     "Ошибка Termux: " + e.getMessage(), Toast.LENGTH_LONG).show();
+            stopEverything();
         }
     }
 
@@ -371,7 +437,7 @@ public class SpeakService extends Service {
                 .setContentText(snippet())
                 .setOnlyAlertOnce(true)
                 .setOngoing(true)
-                .setVisibility(Notification.VISIBILITY_PUBLIC)
+                .setVisibility(Notification.VISIBILITY_PRIVATE)
                 .setDeleteIntent(stop)
                 .addAction(new Notification.Action.Builder(
                         Icon.createWithResource(this, playing

@@ -79,18 +79,6 @@ LLM_SCHEMA = {
     "additionalProperties": False,
 }
 
-LLM_SCHEMA_NAMES = {
-    "type": "object",
-    "properties": {
-        "a": {
-            "type": "array",
-            "items": {"type": "string"},
-        }
-    },
-    "required": ["a"],
-    "additionalProperties": False,
-}
-
 LLM_SYSTEM_PROMPT = (
     "Ты размечаешь русскоязычную художественную главу для озвучки двумя голосами: мужским (m) и женским (f).\n"
     "Для каждого пронумерованного абзаца определи v — голос:\n"
@@ -295,7 +283,7 @@ def tag_signal(para):
     (глагол речи или «она»/«он»). Имя ищем только внутри этой части, чтобы
     обращение внутри реплики («… Гарри, — хмыкнула Мёрфи») не считалось говорящим.
     """
-    for seg in re.split(r"[—–]", para)[1:]:
+    for seg in re.split(r"[—–-]", para)[1:]:
         seg = seg.strip()
         if not seg:
             continue
@@ -360,8 +348,10 @@ class Ledger:
     def save(self):
         if self.path and self.dirty:
             os.makedirs(os.path.dirname(os.path.abspath(self.path)), exist_ok=True)
-            with open(self.path, "w", encoding="utf-8") as f:
+            tmp = self.path + ".tmp"
+            with open(tmp, "w", encoding="utf-8") as f:
                 json.dump(self.data, f, ensure_ascii=False, indent=1, sort_keys=True)
+            os.replace(tmp, self.path)
             self.dirty = False
 
     def names(self):
@@ -554,10 +544,9 @@ def llm_annotate(text, model, mode="classic", ledger=None, num_thread=4, num_ctx
             state = f"Последний говоривший: {last_speaker}" if last_speaker else "(пока никто не говорил)"
             system = (LLM_SYSTEM_PROMPT_NAMES.replace("{n}", str(k))
                       .replace("{cast}", cast).replace("{state}", state))
-            schema = LLM_SCHEMA_NAMES
         else:
             system = LLM_SYSTEM_PROMPT.replace("{n}", str(k))
-            schema = LLM_SCHEMA
+        schema = LLM_SCHEMA
 
         payload = {
             "model": model,
@@ -905,15 +894,9 @@ def write_silence(wav, seconds):
         wav.writeframes(np.zeros(int(SR * seconds), dtype="<i2").tobytes())
 
 
-def synthesize_file(model, src, out_path, fmt, speaker, cast, base_rate,
-                    items=None, text=None):
-    if items is None:
-        with open(src, encoding="utf-8") as f:
-            raw = f.read()
-        items = [(c, speaker, p, False, None, None)
-                 for c, p in make_chunks(prepare_text(raw))]
+def synthesize_file(model, out_path, fmt, items):
     if not items:
-        print(f"пропуск (пустой файл): {src}", file=sys.stderr)
+        print(f"пропуск (пустой файл): {out_path}", file=sys.stderr)
         return None
 
     voices = {}
@@ -970,26 +953,6 @@ def synthesize_file(model, src, out_path, fmt, speaker, cast, base_rate,
         if os.path.exists(wav_path):
             os.remove(wav_path)
         os.rmdir(tmp_dir)
-
-
-def make_chunks(text):
-    """Список (фрагмент, пауза_после)."""
-    chunks = []
-    paragraphs = paragraphs_of(text)
-    for pi, para in enumerate(paragraphs):
-        sentences = []
-        for s in split_sentences(para):
-            sentences.extend(split_long(s))
-        cur = ""
-        for s in sentences:
-            if cur and len(cur) + 1 + len(s) > MAX_CHARS:
-                chunks.append((cur, PAUSE))
-                cur = s
-            else:
-                cur = f"{cur} {s}".strip()
-        if cur:
-            chunks.append((cur, PAUSE if pi < len(paragraphs) - 1 else 0.0))
-    return chunks
 
 
 # ---------------------------------------------------------------- main
@@ -1081,8 +1044,6 @@ def main():
               "и Silero их не прочитает", file=sys.stderr)
 
     model = None
-    if not args.dry_run:
-        model = load_model()
 
     tag_source = args.tag or args.llm_model or (args.prompt if args.llm_model else "")
     if not tag_source and args.plan_file and files:
@@ -1144,9 +1105,15 @@ def main():
         elif args.llm_model:
             ann_dir = os.path.join(args.annotations_dir, model_tag)
             ann_path = os.path.join(ann_dir, base + ".json")
+            saved = None
             if os.path.exists(ann_path) and not args.refresh_llm:
                 with open(ann_path, encoding="utf-8") as f:
                     saved = json.load(f)
+                cached_info = saved.get("info") or {}
+                if not cached_info.get("annotated_ok", True):
+                    print("  кэш разметки неполный, переразмечаю", flush=True)
+                    saved = None
+            if saved is not None:
                 annotation = {"speakers": saved.get("speakers") or saved.get("v"),
                               "t": saved.get("t")}
                 llm_info = saved.get("info") or {}
@@ -1158,9 +1125,12 @@ def main():
                                    num_thread=args.llm_threads, num_ctx=args.llm_ctx)
                 annotation = {"speakers": ann["speakers"], "t": ann["t"]}
                 llm_info = ann["info"]
-                os.makedirs(ann_dir, exist_ok=True)
-                with open(ann_path, "w", encoding="utf-8") as f:
-                    json.dump(ann, f, ensure_ascii=False, indent=1)
+                if llm_info["annotated_ok"]:
+                    os.makedirs(ann_dir, exist_ok=True)
+                    with open(ann_path, "w", encoding="utf-8") as f:
+                        json.dump(ann, f, ensure_ascii=False, indent=1)
+                else:
+                    print("  разметка неполная, в кэш не сохраняю", flush=True)
                 print(
                     f"  разметка LLM: {llm_info['llm_wall_s']:.1f}s "
                     f"(prompt {llm_info['prompt_tokens']} tok/{llm_info['prompt_eval_s']:.1f}s, "
@@ -1196,8 +1166,9 @@ def main():
             print(f"  план озвучки: {out_json} ({len(items)} фрагментов)", flush=True)
             continue
 
-        tts_info = synthesize_file(model, src, out_path, args.format, args.speaker,
-                                   cast, args.base_rate, items=items)
+        if model is None:
+            model = load_model()
+        tts_info = synthesize_file(model, out_path, args.format, items)
         total_s = time.perf_counter() - t0
         if tts_info:
             print(
@@ -1212,7 +1183,7 @@ def main():
                 "time": time.strftime("%Y-%m-%d %H:%M:%S"),
                 "model": args.llm_model,
                 "prompt": args.prompt,
-                "engine": "ollama",
+                "engine": args.llm_backend,
                 "chapter": os.path.basename(src),
                 "llm": llm_info,
                 "tts": tts_info,
