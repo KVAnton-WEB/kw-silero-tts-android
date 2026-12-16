@@ -125,7 +125,7 @@ push_termux "$CACHE/termux_props.sh" "$TERMUX_HOME/termux_props.sh"
 "$ADB" shell am start -n com.termux/.app.TermuxActivity >/dev/null 2>&1 || true
 sleep 2
 "$ADB" shell pm grant dev.kwtts.sharespeak com.termux.permission.RUN_COMMAND
-"$ADB" shell 'dumpsys deviceidle whitelist +com.termux >/dev/null 2>&1; dumpsys deviceidle whitelist +com.termux.api >/dev/null 2>&1' || true
+"$ADB" shell 'dumpsys deviceidle whitelist +com.termux >/dev/null 2>&1; dumpsys deviceidle whitelist +com.termux.api >/dev/null 2>&1; dumpsys deviceidle whitelist +dev.kwtts.sharespeak >/dev/null 2>&1' || true
 
 step "7/7 Проверка"
 "$ADB" shell 'dumpsys package dev.kwtts.sharespeak | grep -E "versionName|RUN_COMMAND" | head -3'

@@ -15,6 +15,8 @@ import android.media.session.PlaybackState;
 import android.os.Handler;
 import android.os.IBinder;
 import android.os.Looper;
+import android.os.PowerManager;
+import android.os.SystemClock;
 import android.util.Log;
 import android.widget.Toast;
 
@@ -57,6 +59,9 @@ public class SpeakService extends Service {
     private volatile int generation = 0;
     private volatile String token = "";
     private volatile int serverContactGen = -1;
+    private volatile int readyGen = -1;
+    private volatile long lastContactMs = 0;
+    private PowerManager.WakeLock wakeLock;
     private final Semaphore clientSlots = new Semaphore(4);
     private String currentText = "";
     private boolean foreground = false;
@@ -198,7 +203,7 @@ public class SpeakService extends Service {
                         }
                     });
                 } else {
-                    main.post(() -> { if (g == generation) serverContactGen = g; });
+                    main.post(() -> touchGen(g));
                 }
                 respond(s, "200 OK");
                 return;
@@ -223,8 +228,6 @@ public class SpeakService extends Service {
                 respond(s, "409 Conflict");
                 return;
             }
-            final int g = gen;
-            main.post(() -> { if (g == generation) serverContactGen = g; });
             tmp = new File(getCacheDir(), "speak_" + gen + "_" + System.nanoTime() + ".wav");
             try (FileOutputStream out = new FileOutputStream(tmp)) {
                 byte[] buf = new byte[16384];
@@ -241,9 +244,16 @@ public class SpeakService extends Service {
                     return;
                 }
             }
-            respond(s, "200 OK");
             final File done = tmp;
             tmp = null;
+            main.post(() -> {
+                if (gen == generation) {
+                    serverContactGen = gen;
+                    lastContactMs = SystemClock.elapsedRealtime();
+                    readyGen = gen;
+                }
+            });
+            respond(s, "200 OK");
             main.post(() -> {
                 if (gen == generation) {
                     startPlayback(done);
@@ -295,15 +305,49 @@ public class SpeakService extends Service {
             nm.notify(NOTIF_ID, n);
         }
         serverContactGen = -1;
-        final int watchGen = gen;
-        main.postDelayed(() -> {
-            if (watchGen == generation && serverContactGen != watchGen) {
-                Toast.makeText(getApplicationContext(), "Termux не ответил", Toast.LENGTH_LONG).show();
-                stopEverything();
-            }
-        }, 20000);
+        readyGen = -1;
+        lastContactMs = SystemClock.elapsedRealtime();
+        acquireWakeLock();
+        scheduleWatchdog(gen);
         startTermux(currentText, gen);
         return START_NOT_STICKY;
+    }
+
+    private void touchGen(int g) {
+        if (g == generation) {
+            serverContactGen = g;
+            lastContactMs = SystemClock.elapsedRealtime();
+        }
+    }
+
+    private void acquireWakeLock() {
+        if (wakeLock == null) {
+            PowerManager pm = (PowerManager) getSystemService(POWER_SERVICE);
+            wakeLock = pm.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "kwtts:tts");
+            wakeLock.setReferenceCounted(false);
+        }
+        wakeLock.acquire(30L * 60 * 1000);
+    }
+
+    private void releaseWakeLock() {
+        if (wakeLock != null && wakeLock.isHeld()) wakeLock.release();
+    }
+
+    private void scheduleWatchdog(final int watchGen) {
+        main.postDelayed(new Runnable() {
+            @Override
+            public void run() {
+                if (watchGen != generation || readyGen == watchGen) return;
+                long now = SystemClock.elapsedRealtime();
+                long limit = serverContactGen == watchGen ? 90000L : 20000L;
+                if (now - lastContactMs >= limit) {
+                    Toast.makeText(getApplicationContext(), "Нет связи с Termux", Toast.LENGTH_LONG).show();
+                    stopEverything();
+                    return;
+                }
+                main.postDelayed(this, 10000);
+            }
+        }, 10000);
     }
 
     private String snippet() {
@@ -407,6 +451,8 @@ public class SpeakService extends Service {
         } catch (Exception e) {
             if (file.exists()) file.delete();
             releasePlayer();
+            releaseWakeLock();
+            generation++;
             foreground = false;
             stopForeground(true);
             nm.cancel(NOTIF_ID);
@@ -495,6 +541,8 @@ public class SpeakService extends Service {
 
     private void finishPlayback() {
         releasePlayer();
+        releaseWakeLock();
+        generation++;
         foreground = false;
         stopForeground(true);
         nm.cancel(NOTIF_ID);
@@ -504,6 +552,7 @@ public class SpeakService extends Service {
     private void stopEverything() {
         generation++;
         releasePlayer();
+        releaseWakeLock();
         foreground = false;
         stopForeground(true);
         nm.cancel(NOTIF_ID);
@@ -513,8 +562,10 @@ public class SpeakService extends Service {
     @Override
     public void onDestroy() {
         serverRunning = false;
+        main.removeCallbacksAndMessages(null);
         try { if (server != null) server.close(); } catch (Exception ignored) {}
         releasePlayer();
+        releaseWakeLock();
         super.onDestroy();
     }
 

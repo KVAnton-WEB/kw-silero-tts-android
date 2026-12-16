@@ -1,9 +1,15 @@
 #!/usr/bin/env python3
-"""Silero v5 TTS для Termux: один голос, чистый текст, опционально play/save."""
+"""Silero v5 TTS для Termux: один голос, чистый текст, опционально play/save.
+
+Модель живёт в фоновом worker-процессе до 20 минут простоя (TTS_IDLE_SECONDS).
+"""
 import argparse
+import json
 import os
+import select
 import shutil
 import signal
+import socket
 import subprocess
 import sys
 import tempfile
@@ -19,6 +25,23 @@ import numpy as np
 import tts_book as tb
 
 SPEAKERS = ["aidar", "baya", "kseniya", "xenia", "eugene"]
+SOCK_PATH = os.path.join(HERE, ".speak.sock")
+LOCK_PATH = os.path.join(HERE, ".speak.lock")
+DEFAULT_IDLE = 20 * 60
+
+
+class Cancelled(Exception):
+    pass
+
+
+class AudioPostError(RuntimeError):
+    pass
+
+
+class WorkerError(RuntimeError):
+    def __init__(self, msg, reported=False):
+        super().__init__(msg)
+        self.reported = reported
 
 
 def notify(msg):
@@ -46,19 +69,22 @@ def read_text(args):
     sys.exit("нет текста: укажи файл, --clipboard или передай текст в stdin")
 
 
-def synth_wav(text, voice, out_wav, pause):
-    model = tb.load_model()
+def synth_wav(text, model, voice, out_wav, pause, on_chunk=None):
     paras = [p for p in tb.paragraphs_of(text) if p.strip()]
     if not paras:
-        sys.exit("пустой текст после чистки")
+        raise ValueError("пустой текст после чистки")
     total = 0
     with wave.open(out_wav, "wb") as wav:
         wav.setnchannels(1)
         wav.setsampwidth(2)
         wav.setframerate(tb.SR)
         for pi, para in enumerate(paras):
+            if on_chunk:
+                on_chunk()
             chunks = tb.split_paragraph_chunks(tb.prepare_text(para))
             for ci, chunk in enumerate(chunks):
+                if on_chunk:
+                    on_chunk()
                 audio = model.apply_tts(
                     ssml_text=tb.make_ssml(chunk), speaker=voice, sample_rate=tb.SR)
                 arr = audio.clamp(-1, 1).squeeze().cpu().numpy().astype(np.float32)
@@ -89,24 +115,292 @@ def post_status(audio_url, endpoint, timeout=5):
         r.read()
 
 
-def play_wav(path, duration):
+def send_audio(audio_url, path, timeout=120):
+    try:
+        with open(path, "rb") as f:
+            data = f.read()
+        req = urllib.request.Request(audio_url, data=data,
+                                     headers={"Content-Type": "audio/wav"})
+        with urllib.request.urlopen(req, timeout=timeout) as r:
+            r.read()
+    except Exception as e:
+        try:
+            post_status(audio_url, "error")
+        except Exception:
+            pass
+        raise AudioPostError(str(e)) from e
+
+
+def play_wav(path, duration, on_tick=None):
     if not shutil.which("termux-media-player"):
-        sys.exit("нет termux-media-player: установи Termux:API")
+        raise RuntimeError("нет termux-media-player: установи Termux:API")
     subprocess.run(["termux-media-player", "stop"], stdout=subprocess.DEVNULL,
                    stderr=subprocess.DEVNULL)
     r = subprocess.run(["termux-media-player", "play", path], capture_output=True, text=True)
     if r.returncode != 0:
-        sys.exit(f"termux-media-player: {(r.stderr or r.stdout).strip()}")
+        raise RuntimeError(f"termux-media-player: {(r.stderr or r.stdout).strip()}")
     deadline = time.monotonic() + duration + 15
-    time.sleep(0.4)
-    while time.monotonic() < deadline:
-        info = subprocess.run(["termux-media-player", "info"], capture_output=True,
-                              text=True).stdout
-        if "Playing" not in info:
+    try:
+        time.sleep(0.4)
+        while time.monotonic() < deadline:
+            if on_tick:
+                on_tick()
+            info = subprocess.run(["termux-media-player", "info"], capture_output=True,
+                                  text=True).stdout
+            if "Playing" not in info:
+                break
+            time.sleep(0.25)
+    finally:
+        subprocess.run(["termux-media-player", "stop"], stdout=subprocess.DEVNULL,
+                       stderr=subprocess.DEVNULL)
+
+
+# ---------------------------------------------------------------- worker
+
+
+def _read_line(sock, limit=4 * 1024 * 1024):
+    data = b""
+    while b"\n" not in data:
+        chunk = sock.recv(65536)
+        if not chunk:
             break
-        time.sleep(0.25)
-    subprocess.run(["termux-media-player", "stop"], stdout=subprocess.DEVNULL,
-                   stderr=subprocess.DEVNULL)
+        data += chunk
+        if len(data) > limit:
+            raise ValueError("слишком большой запрос")
+    return data.split(b"\n", 1)[0]
+
+
+def _read_request(conn):
+    raw = _read_line(conn)
+    if not raw:
+        raise ValueError("пустой запрос")
+    return json.loads(raw.decode("utf-8"))
+
+
+def _send_json(conn, obj):
+    conn.sendall((json.dumps(obj, ensure_ascii=False) + "\n").encode("utf-8"))
+
+
+def _try_connect(timeout=0.5):
+    s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    try:
+        s.settimeout(timeout)
+        s.connect(SOCK_PATH)
+        s.settimeout(None)
+        return s
+    except OSError:
+        s.close()
+        return None
+
+
+def _ensure_daemon():
+    s = _try_connect()
+    if s:
+        return s
+    try:
+        os.unlink(SOCK_PATH)
+    except FileNotFoundError:
+        pass
+    log_path = os.path.join(HERE, "speak.log")
+    with open(log_path, "a") as log:
+        subprocess.Popen(
+            [sys.executable, os.path.abspath(__file__), "--serve"],
+            stdin=subprocess.DEVNULL, stdout=log, stderr=log,
+            start_new_session=True, close_fds=True, cwd=HERE,
+        )
+    deadline = time.monotonic() + 30
+    while time.monotonic() < deadline:
+        time.sleep(0.1)
+        s = _try_connect()
+        if s:
+            return s
+    raise RuntimeError("TTS worker не запустился")
+
+
+def call_worker(req):
+    s = _ensure_daemon()
+    try:
+        s.sendall((json.dumps(req, ensure_ascii=False) + "\n").encode("utf-8"))
+        raw = _read_line(s)
+    finally:
+        s.close()
+    if not raw:
+        raise WorkerError("TTS worker закрыл соединение")
+    resp = json.loads(raw.decode("utf-8"))
+    if not resp.get("ok"):
+        if resp.get("cancelled"):
+            raise SystemExit(143)
+        raise WorkerError(resp.get("error") or "TTS ошибка", resp.get("reported", False))
+    return resp.get("result") or {}
+
+
+def _poll_job(listener, conn, pending):
+    r, _, _ = select.select([listener, conn], [], [], 0)
+    if conn in r:
+        try:
+            if conn.recv(1, socket.MSG_PEEK) == b"":
+                raise Cancelled()
+        except BlockingIOError:
+            pass
+    if listener in r:
+        while select.select([listener], [], [], 0)[0]:
+            new_conn, _ = listener.accept()
+            try:
+                req = _read_request(new_conn)
+            except Exception:
+                new_conn.close()
+                continue
+            if pending[0] is not None:
+                pending[0][0].close()
+            pending[0] = (new_conn, req)
+        raise Cancelled()
+
+
+def process_job(req, state, listener, conn, pending):
+    android_url = req.get("android_url") or ""
+    text = req.get("text") or ""
+    voice = req.get("voice") or "xenia"
+    pause = float(req.get("pause", 0.35))
+    out = req.get("out") or ""
+    fmt = req.get("fmt") or ""
+    no_play = bool(req.get("no_play"))
+    need_wake = not no_play or bool(android_url)
+    wake = shutil.which("termux-wake-lock")
+    if wake and need_wake:
+        subprocess.run([wake], check=False, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    last_hb = [0.0]
+
+    def tick():
+        now = time.monotonic()
+        if android_url and now - last_hb[0] >= 20:
+            try:
+                post_status(android_url, "alive", timeout=2)
+            except Exception:
+                pass
+            last_hb[0] = time.monotonic()
+        _poll_job(listener, conn, pending)
+
+    try:
+        if android_url:
+            try:
+                post_status(android_url, "alive", timeout=2)
+            except Exception:
+                pass
+            last_hb[0] = time.monotonic()
+        if state["model"] is None:
+            state["model"] = tb.load_model()
+        fd, tmp_wav = tempfile.mkstemp(prefix=".speak_", suffix=".wav", dir=HERE)
+        os.close(fd)
+        try:
+            tick()
+            duration = synth_wav(text, state["model"], voice, tmp_wav, pause, on_chunk=tick)
+            if out:
+                parent = os.path.dirname(os.path.abspath(out))
+                if parent:
+                    os.makedirs(parent, exist_ok=True)
+                if fmt == "wav":
+                    shutil.copyfile(tmp_wav, out)
+                else:
+                    encode(tmp_wav, out, fmt)
+            if android_url:
+                send_audio(android_url, tmp_wav)
+            elif not no_play:
+                play_wav(tmp_wav, duration, on_tick=tick)
+            return {"duration": duration}
+        finally:
+            if os.path.exists(tmp_wav):
+                os.remove(tmp_wav)
+    except Cancelled:
+        raise
+    except BaseException as e:
+        if isinstance(e, SystemExit) and e.code == 143:
+            raise
+        notify(f"TTS ошибка: {e}")
+        if android_url and not isinstance(e, AudioPostError):
+            try:
+                post_status(android_url, "error")
+            except Exception:
+                pass
+        raise
+    finally:
+        if wake and need_wake:
+            unlock = os.path.join(os.path.dirname(wake), "termux-wake-unlock")
+            if os.path.exists(unlock):
+                subprocess.run([unlock], check=False, stdout=subprocess.DEVNULL,
+                               stderr=subprocess.DEVNULL)
+
+
+def serve():
+    import fcntl
+
+    lock = open(LOCK_PATH, "a+")
+    try:
+        fcntl.flock(lock.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except OSError:
+        lock.close()
+        return
+
+    def stop(signum, frame):
+        raise SystemExit(0)
+
+    signal.signal(signal.SIGTERM, stop)
+    if os.path.exists(SOCK_PATH):
+        os.unlink(SOCK_PATH)
+    listener = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    listener.bind(SOCK_PATH)
+    listener.listen(4)
+    state = {"model": None}
+    next_job = None
+    try:
+        while True:
+            if next_job is None:
+                idle = float(os.environ.get("TTS_IDLE_SECONDS", DEFAULT_IDLE))
+                listener.settimeout(idle)
+                try:
+                    conn, _ = listener.accept()
+                except socket.timeout:
+                    break
+                except OSError:
+                    break
+                try:
+                    req = _read_request(conn)
+                except Exception:
+                    conn.close()
+                    continue
+            else:
+                conn, req = next_job
+                next_job = None
+            pending = [None]
+            try:
+                result = process_job(req, state, listener, conn, pending)
+                resp = {"ok": True, "result": result}
+            except Cancelled:
+                resp = {"ok": False, "cancelled": True}
+            except BaseException as e:
+                if isinstance(e, SystemExit) and e.code == 0:
+                    raise
+                resp = {"ok": False, "error": str(e),
+                        "reported": bool(req.get("android_url"))}
+            try:
+                _send_json(conn, resp)
+            except Exception:
+                pass
+            try:
+                conn.close()
+            except Exception:
+                pass
+            if pending[0] is not None:
+                next_job = pending[0]
+    finally:
+        listener.close()
+        try:
+            os.unlink(SOCK_PATH)
+        except OSError:
+            pass
+        lock.close()
+
+
+# ---------------------------------------------------------------- client
 
 
 def main():
@@ -134,13 +428,10 @@ def main():
         print("\n\n".join(tb.prepare_text(p) for p in paras))
         return
 
-    parent = os.path.dirname(os.path.abspath(args.out)) if args.out else ""
-    if parent:
-        os.makedirs(parent, exist_ok=True)
-
+    out = os.path.abspath(os.path.expanduser(args.out)) if args.out else ""
     fmt = ""
-    if args.out:
-        ext = os.path.splitext(args.out)[1].lower()
+    if out:
+        ext = os.path.splitext(out)[1].lower()
         if ext == ".wav":
             fmt = "wav"
         elif ext in (".opus", ".ogg"):
@@ -149,13 +440,11 @@ def main():
             fmt = "mp3"
         else:
             sys.exit("--out должен быть .wav, .opus или .mp3")
-    if args.no_play and not args.out and not args.android_url:
+        parent = os.path.dirname(out)
+        if parent:
+            os.makedirs(parent, exist_ok=True)
+    if args.no_play and not out and not args.android_url:
         sys.exit("с --no-play укажи --out")
-
-    need_wake = not args.no_play or bool(args.android_url)
-    wake = shutil.which("termux-wake-lock")
-    if wake and need_wake:
-        subprocess.run([wake], check=False, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
 
     if args.android_url:
         try:
@@ -163,47 +452,34 @@ def main():
         except Exception:
             pass
 
-    fd, tmp_wav = tempfile.mkstemp(prefix=".speak_", suffix=".wav", dir=HERE)
-    os.close(fd)
+    req = {
+        "text": "\n\n".join(paras),
+        "voice": args.voice,
+        "pause": args.pause,
+        "out": out,
+        "fmt": fmt,
+        "no_play": args.no_play,
+        "android_url": args.android_url,
+    }
     try:
-        duration = synth_wav("\n\n".join(paras), args.voice, tmp_wav, args.pause)
-        if args.out:
-            if fmt == "wav":
-                shutil.copyfile(tmp_wav, args.out)
-            else:
-                encode(tmp_wav, args.out, fmt)
-        if args.android_url:
-            try:
-                with open(tmp_wav, "rb") as f:
-                    data = f.read()
-                req = urllib.request.Request(args.android_url, data=data,
-                                             headers={"Content-Type": "audio/wav"})
-                with urllib.request.urlopen(req, timeout=120) as r:
-                    r.read()
-            except Exception as e:
-                print(f"android-url: {e}", file=sys.stderr)
-                return
-        elif not args.no_play:
-            play_wav(tmp_wav, duration)
+        call_worker(req)
     except BaseException as e:
         if isinstance(e, SystemExit) and e.code == 143:
             raise
-        notify(f"TTS ошибка: {e}")
-        if args.android_url:
-            try:
-                post_status(args.android_url, "error")
-            except Exception:
-                pass
+        reported = getattr(e, "reported", False)
+        print(f"TTS ошибка: {e}", file=sys.stderr)
+        if not reported:
+            notify(f"TTS ошибка: {e}")
+            if args.android_url:
+                try:
+                    post_status(args.android_url, "error")
+                except Exception:
+                    pass
         raise
-    finally:
-        if os.path.exists(tmp_wav):
-            os.remove(tmp_wav)
-        if wake and need_wake:
-            unlock = os.path.join(os.path.dirname(wake), "termux-wake-unlock")
-            if os.path.exists(unlock):
-                subprocess.run([unlock], check=False, stdout=subprocess.DEVNULL,
-                               stderr=subprocess.DEVNULL)
 
 
 if __name__ == "__main__":
-    main()
+    if len(sys.argv) > 1 and sys.argv[1] == "--serve":
+        serve()
+    else:
+        main()
