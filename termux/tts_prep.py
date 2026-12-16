@@ -12,7 +12,40 @@ SSML v5: корневой <speak>, <break time="0.7s"/>, <p>, <s>.
 """
 
 import re
+import unicodedata
 import warnings
+
+_LATIN_SPECIAL = {"ß": "ss", "ø": "o", "Ø": "O", "æ": "ae", "Æ": "AE", "œ": "oe", "Œ": "OE"}
+_CYR_EQUIV = {"a": "а", "e": "е", "i": "и", "o": "о", "u": "у", "y": "ы",
+              "c": "с", "p": "р", "x": "х", "k": "к", "m": "м", "t": "т"}
+
+
+def _strip_latin_accents(text):
+    """Латинская диакритика: «стóит» -> «стоит», «café» -> «cafe» (для latin_to_cyrillic)."""
+    out = []
+    for i, ch in enumerate(text):
+        if ord(ch) > 127 and ch.isalpha():
+            if ch in _LATIN_SPECIAL:
+                out.append(_LATIN_SPECIAL[ch])
+                continue
+            try:
+                name = unicodedata.name(ch)
+            except ValueError:
+                name = ""
+            if name.startswith("LATIN"):
+                base = "".join(c for c in unicodedata.normalize("NFKD", ch)
+                               if not unicodedata.combining(c))
+                if base and base.isascii():
+                    near_cyr = ((i > 0 and "\u0400" <= text[i - 1] <= "\u04ff")
+                                or (i + 1 < len(text) and "\u0400" <= text[i + 1] <= "\u04ff"))
+                    if near_cyr and base in _CYR_EQUIV:
+                        out.append(_CYR_EQUIV[base])
+                    else:
+                        out.append(base)
+                    continue
+        out.append(ch)
+    return "".join(out)
+
 
 _RN = None
 _RN_TRIED = False
@@ -257,7 +290,7 @@ def normalize(text, spell_latin=False):
     """
     parts = re.split(r"(<[^>]+>)", text)
     return "".join(
-        p if p.startswith("<") else _normalize_chunk(_rn_normalize(p), spell_latin)
+        p if p.startswith("<") else _normalize_chunk(_rn_normalize(_strip_latin_accents(p)), spell_latin)
         for p in parts)
 
 
