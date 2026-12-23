@@ -162,6 +162,8 @@ kw-silero-tts-android/
 │       ├── StopActivity.java        # ярлык «Стоп озвучка»
 │       ├── SpeakBaseActivity.java   # проверка разрешения Termux
 │       ├── OpusSaver.java           # склейка WAV-чанков и кодирование в Opus
+│       ├── CheckVoiceDataActivity.java  # CHECK_TTS_DATA для системных настроек TTS
+│       ├── GetSampleTextActivity.java   # GET_SAMPLE_TEXT для системных настроек TTS
 │       ├── PcmResampler.java        # ресемплинг PCM под системную скорость TTS
 │       ├── SileroTtsService.java    # системный TextToSpeechService (PCM в SynthesisCallback)
 │       ├── TtsAudioReceiver.java    # локальный HTTP-приёмник WAV-чанков для системного TTS
