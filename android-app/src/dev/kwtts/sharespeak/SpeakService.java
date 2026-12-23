@@ -5,6 +5,7 @@ import android.app.NotificationChannel;
 import android.app.NotificationManager;
 import android.app.PendingIntent;
 import android.app.Service;
+import android.content.Context;
 import android.content.Intent;
 import android.graphics.drawable.Icon;
 import android.media.AudioAttributes;
@@ -12,6 +13,7 @@ import android.media.MediaMetadata;
 import android.media.MediaPlayer;
 import android.media.session.MediaSession;
 import android.media.session.PlaybackState;
+import android.os.Bundle;
 import android.os.Handler;
 import android.os.IBinder;
 import android.os.Looper;
@@ -23,6 +25,7 @@ import android.widget.Toast;
 import java.io.BufferedInputStream;
 import java.io.ByteArrayOutputStream;
 import java.io.File;
+import java.io.FileInputStream;
 import java.io.FileOutputStream;
 import java.io.IOException;
 import java.io.OutputStream;
@@ -32,12 +35,17 @@ import java.net.ServerSocket;
 import java.net.Socket;
 import java.nio.charset.StandardCharsets;
 import java.security.SecureRandom;
+import java.text.SimpleDateFormat;
+import java.util.Date;
+import java.util.Locale;
 import java.util.concurrent.Semaphore;
 
 public class SpeakService extends Service {
     public static final String ACTION_START = "dev.kwtts.sharespeak.START";
     public static final String ACTION_TOGGLE = "dev.kwtts.sharespeak.TOGGLE";
     public static final String ACTION_STOP = "dev.kwtts.sharespeak.STOP";
+    public static final String ACTION_RESTART = "dev.kwtts.sharespeak.RESTART";
+    public static final String ACTION_SAVE = "dev.kwtts.sharespeak.SAVE";
     public static final String EXTRA_TEXT = "text";
 
     private static final String TAG = "SpeakService";
@@ -46,6 +54,11 @@ public class SpeakService extends Service {
     private static final String CHANNEL = "speak_playback";
     private static final int REQ_TOGGLE = 1;
     private static final int REQ_STOP = 2;
+    private static final int REQ_RESTART = 3;
+    private static final int REQ_SAVE = 4;
+    private static final String CUSTOM_RESTART = "restart";
+    private static final String CUSTOM_SAVE = "save";
+    private static final String CUSTOM_STOP = "stop";
     private static final long MAX_AUDIO = 100L * 1024 * 1024;
 
     private final Handler main = new Handler(Looper.getMainLooper());
@@ -65,6 +78,7 @@ public class SpeakService extends Service {
     private final Semaphore clientSlots = new Semaphore(4);
     private String currentText = "";
     private boolean foreground = false;
+    private boolean saving = false;
 
     private final Runnable progressTick = new Runnable() {
         @Override
@@ -288,6 +302,14 @@ public class SpeakService extends Service {
             togglePlayback();
             return START_NOT_STICKY;
         }
+        if (ACTION_RESTART.equals(action)) {
+            restartPlayback();
+            return START_NOT_STICKY;
+        }
+        if (ACTION_SAVE.equals(action)) {
+            saveCurrent();
+            return START_NOT_STICKY;
+        }
         String text = intent == null ? null : intent.getStringExtra(EXTRA_TEXT);
         if (text == null || text.trim().isEmpty()) {
             stopEverything();
@@ -431,6 +453,15 @@ public class SpeakService extends Service {
                     }
                 }
                 @Override public void onStop() { finishPlayback(); }
+                @Override public void onCustomAction(String action, Bundle extras) {
+                    if (CUSTOM_RESTART.equals(action)) {
+                        restartPlayback();
+                    } else if (CUSTOM_SAVE.equals(action)) {
+                        saveCurrent();
+                    } else if (CUSTOM_STOP.equals(action)) {
+                        finishPlayback();
+                    }
+                }
                 @Override public void onSeekTo(long pos) {
                     if (player != null) {
                         player.seekTo((int) pos);
@@ -471,12 +502,20 @@ public class SpeakService extends Service {
                 .setActions(PlaybackState.ACTION_PLAY | PlaybackState.ACTION_PAUSE
                         | PlaybackState.ACTION_PLAY_PAUSE | PlaybackState.ACTION_STOP
                         | PlaybackState.ACTION_SEEK_TO)
+                .addCustomAction(new PlaybackState.CustomAction.Builder(
+                        CUSTOM_RESTART, "Заново", android.R.drawable.ic_media_previous).build())
+                .addCustomAction(new PlaybackState.CustomAction.Builder(
+                        CUSTOM_SAVE, "Сохранить файл", android.R.drawable.ic_menu_save).build())
+                .addCustomAction(new PlaybackState.CustomAction.Builder(
+                        CUSTOM_STOP, "Стоп", android.R.drawable.ic_menu_close_clear_cancel).build())
                 .setState(state, pos, state == PlaybackState.STATE_PLAYING ? 1.0f : 0.0f);
         session.setPlaybackState(pb.build());
 
         boolean playing = state == PlaybackState.STATE_PLAYING;
         PendingIntent toggle = serviceIntent(ACTION_TOGGLE, REQ_TOGGLE);
         PendingIntent stop = serviceIntent(ACTION_STOP, REQ_STOP);
+        PendingIntent restart = serviceIntent(ACTION_RESTART, REQ_RESTART);
+        PendingIntent save = serviceIntent(ACTION_SAVE, REQ_SAVE);
         Notification.Builder b = new Notification.Builder(this, CHANNEL)
                 .setSmallIcon(android.R.drawable.ic_btn_speak_now)
                 .setContentTitle("Озвучивание")
@@ -491,11 +530,17 @@ public class SpeakService extends Service {
                                 : android.R.drawable.ic_media_play),
                         playing ? "Пауза" : "Продолжить", toggle).build())
                 .addAction(new Notification.Action.Builder(
+                        Icon.createWithResource(this, android.R.drawable.ic_media_previous),
+                        "Заново", restart).build())
+                .addAction(new Notification.Action.Builder(
+                        Icon.createWithResource(this, android.R.drawable.ic_menu_save),
+                        "Сохранить файл", save).build())
+                .addAction(new Notification.Action.Builder(
                         Icon.createWithResource(this, android.R.drawable.ic_menu_close_clear_cancel),
                         "Стоп", stop).build())
                 .setStyle(new Notification.MediaStyle()
                         .setMediaSession(session.getSessionToken())
-                        .setShowActionsInCompactView(0, 1));
+                        .setShowActionsInCompactView(0, 1, 2));
         if (dur > 0) {
             b.setProgress(dur, pos, false);
         }
@@ -519,6 +564,61 @@ public class SpeakService extends Service {
             updatePlayingState(PlaybackState.STATE_PLAYING);
             main.postDelayed(progressTick, 1000);
         }
+    }
+
+    private void restartPlayback() {
+        if (player == null) return;
+        try {
+            player.seekTo(0);
+            if (!player.isPlaying()) player.start();
+        } catch (Exception e) {
+            return;
+        }
+        main.removeCallbacks(progressTick);
+        updatePlayingState(PlaybackState.STATE_PLAYING);
+        main.postDelayed(progressTick, 1000);
+    }
+
+    private void saveCurrent() {
+        File file = currentFile;
+        if (file == null || !file.exists()) {
+            Toast.makeText(getApplicationContext(), "Нет файла для сохранения", Toast.LENGTH_SHORT).show();
+            return;
+        }
+        if (saving) {
+            Toast.makeText(getApplicationContext(), "Уже сохраняю…", Toast.LENGTH_SHORT).show();
+            return;
+        }
+        final FileInputStream in;
+        try {
+            // открытый fd переживёт удаление файла при завершении воспроизведения
+            in = new FileInputStream(file);
+        } catch (IOException e) {
+            Toast.makeText(getApplicationContext(), "Ошибка: " + e.getMessage(), Toast.LENGTH_SHORT).show();
+            return;
+        }
+        saving = true;
+        final String name = "ozvuchka_" + new SimpleDateFormat("yyyyMMdd_HHmmss", Locale.US)
+                .format(new Date()) + ".opus";
+        Toast.makeText(getApplicationContext(), "Сохраняю в Opus…", Toast.LENGTH_SHORT).show();
+        final Context app = getApplicationContext();
+        new Thread(() -> {
+            String msg;
+            try {
+                OpusSaver.save(app, in, name);
+                msg = "Сохранено в Загрузки: " + name;
+            } catch (Exception e) {
+                Log.e(TAG, "save opus failed", e);
+                msg = "Не удалось сохранить: " + e.getMessage();
+            } finally {
+                try { in.close(); } catch (Exception ignored) {}
+            }
+            final String result = msg;
+            main.post(() -> {
+                saving = false;
+                Toast.makeText(app, result, Toast.LENGTH_LONG).show();
+            });
+        }, "opus-save").start();
     }
 
     private void releasePlayer() {

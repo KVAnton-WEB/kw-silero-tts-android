@@ -13,6 +13,9 @@ mkdir -p "$TMPDIR" "$PIP_CACHE_DIR"
 
 echo "[1/4] apt: python, python-pip, ffmpeg, openblas, numpy, termux-api"
 apt-get update -qq
+# репозиторий Termux новее закреплённого bootstrap (libc++): обновляем базу до установки ffmpeg
+apt-get -o Dpkg::Options::=--force-confdef \
+        -o Dpkg::Options::=--force-confold upgrade -y
 apt-get -o Dpkg::Options::=--force-confdef \
         -o Dpkg::Options::=--force-confold \
         install -y python python-pip ffmpeg libopenblas python-numpy termux-api

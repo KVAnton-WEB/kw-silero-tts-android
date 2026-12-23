@@ -9,7 +9,9 @@ import android.widget.Toast;
 
 public abstract class SpeakBaseActivity extends Activity {
     private static final int REQ = 1;
+    private static final int REQ_NOTIF = 2;
     private static final String PERM = "com.termux.permission.RUN_COMMAND";
+    private static final String PERM_NOTIF = "android.permission.POST_NOTIFICATIONS";
     private String pendingText;
 
     protected void speakOrRequest(String text) {
@@ -22,6 +24,16 @@ public abstract class SpeakBaseActivity extends Activity {
             pendingText = text;
             requestPermissions(new String[]{PERM}, REQ);
         } else {
+            continueSpeak(text);
+        }
+    }
+
+    private void continueSpeak(String text) {
+        if (Build.VERSION.SDK_INT >= 33
+                && checkSelfPermission(PERM_NOTIF) != PackageManager.PERMISSION_GRANTED) {
+            pendingText = text;
+            requestPermissions(new String[]{PERM_NOTIF}, REQ_NOTIF);
+        } else {
             send(text);
         }
     }
@@ -29,11 +41,16 @@ public abstract class SpeakBaseActivity extends Activity {
     @Override
     public void onRequestPermissionsResult(int code, String[] perms, int[] grants) {
         super.onRequestPermissionsResult(code, perms, grants);
-        if (code == REQ && grants.length > 0 && grants[0] == PackageManager.PERMISSION_GRANTED) {
+        if (code == REQ) {
+            if (grants.length > 0 && grants[0] == PackageManager.PERMISSION_GRANTED) {
+                continueSpeak(pendingText);
+            } else {
+                Toast.makeText(this, "Нужно разрешение Termux", Toast.LENGTH_LONG).show();
+                finish();
+            }
+        } else if (code == REQ_NOTIF) {
+            // без разрешения на уведомления озвучка всё равно работает
             send(pendingText);
-        } else {
-            Toast.makeText(this, "Нужно разрешение Termux", Toast.LENGTH_LONG).show();
-            finish();
         }
     }
 
