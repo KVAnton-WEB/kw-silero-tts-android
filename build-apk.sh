@@ -4,6 +4,7 @@
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "$0")" && pwd)"
+. "$ROOT/fetch.sh"
 B="$ROOT/.build"
 mkdir -p "$B" "$ROOT/apk"
 
@@ -13,33 +14,6 @@ BT_URL="https://dl.google.com/android/repository/build-tools_r34-linux.zip"
 BT_SHA="e858c4b60069d0431051b225d384413b1643e1289b00a4825aed347f25bd510f"
 JAR_URL="https://raw.githubusercontent.com/Sable/android-platforms/master/android-31/android.jar"
 JAR_SHA="d53c940da56e816deb259c3b43b667b43d82d8615029ee10fa5bff641ef0123d"
-
-hash_file() {
-    if command -v sha256sum >/dev/null 2>&1; then
-        sha256sum "$1" | awk '{print $1}'
-    else
-        shasum -a 256 "$1" | awk '{print $1}'
-    fi
-}
-
-fetch() {
-    local url="$1" out="$2" sha="$3"
-    if [ -s "$out" ]; then
-        if [ "$(hash_file "$out")" = "$sha" ]; then return 0; fi
-        echo "Кэш не совпал по sha256, качаю заново: $(basename "$out")"
-        rm -f "$out"
-    fi
-    echo "Скачиваю $(basename "$out") ..."
-    curl -L --fail --retry 3 --progress-bar -o "$out.part" "$url"
-    local actual
-    actual="$(hash_file "$out.part")"
-    if [ "$actual" != "$sha" ]; then
-        rm -f "$out.part"
-        echo "ОШИБКА: sha256 $(basename "$out"): ожидался $sha, получен $actual" >&2
-        exit 1
-    fi
-    mv "$out.part" "$out"
-}
 
 if [ ! -x "$B/jdk/bin/javac" ]; then
     fetch "$JDK_URL" "$B/jdk.tar.gz" "$JDK_SHA"
@@ -56,15 +30,21 @@ chmod +x "$B/android-14/aapt2" "$B/android-14/d8" "$B/android-14/zipalign" "$B/a
 export JAVA_HOME="$B/jdk"
 export PATH="$B/jdk/bin:$PATH"
 SRC="$ROOT/android-app/src/dev/kwtts/sharespeak"
+RES="$ROOT/android-app/res"
 MANIFEST="$ROOT/android-app/AndroidManifest.xml"
 KEYSTORE="$ROOT/android-app/debug.keystore"
+GEN="$B/gen"
 
-rm -rf "$B/classes" "$B/dexout" "$B/app.unsigned.apk" "$B/app.aligned.apk" "$B/app.apk"
-mkdir -p "$B/classes" "$B/dexout"
+rm -rf "$B/classes" "$B/dexout" "$B/gen" "$B/res.zip" "$B/app.unsigned.apk" "$B/app.aligned.apk" "$B/app.apk"
+mkdir -p "$B/classes" "$B/dexout" "$GEN"
 
-javac --release 8 -cp "$B/android.jar" -d "$B/classes" "$SRC"/*.java
-"$B/android-14/d8" --release --lib "$B/android.jar" --min-api 26 --output "$B/dexout" "$B"/classes/dev/kwtts/sharespeak/*.class
-"$B/android-14/aapt2" link -o "$B/app.unsigned.apk" -I "$B/android.jar" --manifest "$MANIFEST"
+"$B/android-14/aapt2" compile --dir "$RES" -o "$B/res.zip"
+"$B/android-14/aapt2" link -o "$B/app.unsigned.apk" -I "$B/android.jar" \
+    --manifest "$MANIFEST" --java "$GEN" "$B/res.zip"
+javac --release 8 -cp "$B/android.jar" -d "$B/classes" \
+    "$GEN"/dev/kwtts/sharespeak/R.java "$SRC"/*.java
+"$B/android-14/d8" --release --lib "$B/android.jar" --min-api 26 --output "$B/dexout" \
+    "$B"/classes/dev/kwtts/sharespeak/*.class
 (cd "$B/dexout" && zip -q "$B/app.unsigned.apk" classes.dex)
 "$B/android-14/zipalign" -f 4 "$B/app.unsigned.apk" "$B/app.aligned.apk"
 if [ ! -f "$KEYSTORE" ]; then
