@@ -6,6 +6,7 @@
 import argparse
 import json
 import os
+import re
 import select
 import shutil
 import signal
@@ -14,6 +15,7 @@ import subprocess
 import sys
 import tempfile
 import time
+import traceback
 import urllib.request
 import wave
 
@@ -85,9 +87,9 @@ def synth_wav(text, model, voice, out_wav, pause, on_chunk=None):
             for ci, chunk in enumerate(chunks):
                 if on_chunk:
                     on_chunk()
-                audio = model.apply_tts(
-                    ssml_text=tb.make_ssml(chunk), speaker=voice, sample_rate=tb.SR)
-                arr = audio.clamp(-1, 1).squeeze().cpu().numpy().astype(np.float32)
+                arr = synth_text(model, chunk, voice, on_tick=on_chunk)
+                if arr is None or not len(arr):
+                    continue
                 wav.writeframes((arr * 32767).astype("<i2").tobytes())
                 total += len(arr)
                 if ci < len(chunks) - 1:
@@ -129,6 +131,125 @@ def send_audio(audio_url, path, timeout=120):
         except Exception:
             pass
         raise AudioPostError(str(e)) from e
+
+
+def send_chunk(audio_url, path, seq, timeout=120):
+    url = audio_url.replace("/audio?", "/chunk?", 1) + "&seq=" + str(int(seq))
+    try:
+        with open(path, "rb") as f:
+            data = f.read()
+        req = urllib.request.Request(url, data=data,
+                                     headers={"Content-Type": "audio/wav"})
+        with urllib.request.urlopen(req, timeout=timeout) as r:
+            r.read()
+    except Exception as e:
+        try:
+            post_status(audio_url, "error")
+        except Exception:
+            pass
+        raise AudioPostError(str(e)) from e
+
+
+_SPEECH_RE = re.compile(r"[А-Яа-яЁё]")
+
+
+def has_speech(text):
+    return bool(_SPEECH_RE.search(text or ""))
+
+
+def _to_numpy(audio):
+    arr = audio.clamp(-1, 1).squeeze().cpu().numpy().astype(np.float32)
+    return np.asarray(arr).reshape(-1)
+
+
+def synth_text(model, text, voice, on_tick=None):
+    """Один фрагмент текста -> PCM float32 или None.
+
+    Пустой/непроизносимый фрагмент не отправляем в Silero (иначе пустой SSML
+    валит модель). При ошибке пробуем plain-текст и разбиение на предложения,
+    чтобы один плохой фрагмент не ронял весь поток.
+    """
+    text = (text or "").strip()
+    if not has_speech(text):
+        return None
+    if on_tick:
+        on_tick()
+    for kwargs in ({"ssml_text": tb.make_ssml(text)}, {"text": text}):
+        try:
+            audio = model.apply_tts(speaker=voice, sample_rate=tb.SR, **kwargs)
+            arr = _to_numpy(audio)
+            return arr if len(arr) else None
+        except Exception:
+            traceback.print_exc()
+    sentences = tb.split_sentences(text)
+    if len(sentences) > 1:
+        arrays = []
+        for sentence in sentences:
+            arr = synth_text(model, sentence, voice, on_tick=on_tick)
+            if arr is not None and len(arr):
+                arrays.append(arr)
+        if arrays:
+            return np.concatenate(arrays)
+    return None
+
+
+def synth_chunk_wav(model, voice, parts, out_path, on_tick=None):
+    """Синтез чанка (список частей с паузами) в отдельный WAV."""
+    total_frames = 0
+    produced = False
+    with wave.open(out_path, "wb") as wav:
+        wav.setnchannels(1)
+        wav.setsampwidth(2)
+        wav.setframerate(tb.SR)
+        for part in parts:
+            arr = synth_text(model, part.get("text", ""), voice, on_tick=on_tick)
+            if arr is not None and len(arr):
+                wav.writeframes((arr * 32767).astype("<i2").tobytes())
+                total_frames += len(arr)
+                produced = True
+            pause = float(part.get("pause") or 0)
+            if pause > 0:
+                tb.write_silence(wav, pause)
+                total_frames += int(tb.SR * pause)
+    return (total_frames / tb.SR) if produced else 0.0
+
+
+def stream_to_android(text, model, voice, audio_url, pause=0.35,
+                      min_chars=tb.STREAM_MIN_CHARS,
+                      max_chars=tb.STREAM_MAX_CHARS, on_tick=None,
+                      on_chunk_wav=None):
+    paras = [tb.prepare_text(p) for p in tb.paragraphs_of(text) if p.strip()]
+    if not paras:
+        raise ValueError("пустой текст после чистки")
+    chunks = tb.split_stream_chunks(
+        paras, min_chars=min_chars, max_chars=max_chars,
+        mid_pause=0.25, para_pause=pause,
+    )
+    if not chunks:
+        raise ValueError("пустой текст после чистки")
+    fd, tmp_chunk = tempfile.mkstemp(prefix=".chunk_", suffix=".wav", dir=HERE)
+    os.close(fd)
+    try:
+        sent = 0
+        total = 0.0
+        for parts in chunks:
+            if on_tick:
+                on_tick()
+            duration = synth_chunk_wav(model, voice, parts, tmp_chunk, on_tick=on_tick)
+            if duration <= 0:
+                continue
+            if on_chunk_wav:
+                on_chunk_wav(tmp_chunk)
+            send_chunk(audio_url, tmp_chunk, sent)
+            sent += 1
+            total += duration
+        if sent == 0:
+            raise RuntimeError("не удалось синтезировать текст")
+        post_status(audio_url, "done")
+        return {"duration": total, "chunks": sent}
+    finally:
+        if os.path.exists(tmp_chunk):
+            os.remove(tmp_chunk)
 
 
 def play_wav(path, duration, on_tick=None):
@@ -289,6 +410,51 @@ def process_job(req, state, listener, conn, pending):
             last_hb[0] = time.monotonic()
         if state["model"] is None:
             state["model"] = tb.load_model()
+        if android_url:
+            master = None
+            master_wav = None
+
+            def append_master(chunk_path):
+                nonlocal master_wav
+                if master is None:
+                    return
+                if master_wav is None:
+                    fd2, master_path = tempfile.mkstemp(prefix=".master_", suffix=".wav", dir=HERE)
+                    os.close(fd2)
+                    master["path"] = master_path
+                    master_wav = wave.open(master_path, "wb")
+                    master_wav.setnchannels(1)
+                    master_wav.setsampwidth(2)
+                    master_wav.setframerate(tb.SR)
+                with wave.open(chunk_path, "rb") as r:
+                    master_wav.writeframes(r.readframes(r.getnframes()))
+
+            if out:
+                master = {}
+            try:
+                result = stream_to_android(
+                    text, state["model"], voice, android_url, pause=pause,
+                    on_tick=tick, on_chunk_wav=append_master if out else None,
+                )
+                if out and master and master_wav is not None:
+                    master_wav.close()
+                    master_wav = None
+                    parent = os.path.dirname(os.path.abspath(out))
+                    if parent:
+                        os.makedirs(parent, exist_ok=True)
+                    if fmt == "wav":
+                        shutil.copyfile(master["path"], out)
+                    else:
+                        encode(master["path"], out, fmt)
+                return result
+            finally:
+                if master_wav is not None:
+                    try:
+                        master_wav.close()
+                    except Exception:
+                        pass
+                if master and os.path.exists(master.get("path", "")):
+                    os.remove(master["path"])
         fd, tmp_wav = tempfile.mkstemp(prefix=".speak_", suffix=".wav", dir=HERE)
         os.close(fd)
         try:
@@ -302,9 +468,7 @@ def process_job(req, state, listener, conn, pending):
                     shutil.copyfile(tmp_wav, out)
                 else:
                     encode(tmp_wav, out, fmt)
-            if android_url:
-                send_audio(android_url, tmp_wav)
-            elif not no_play:
+            if not no_play:
                 play_wav(tmp_wav, duration, on_tick=tick)
             return {"duration": duration}
         finally:
@@ -316,6 +480,7 @@ def process_job(req, state, listener, conn, pending):
         if isinstance(e, SystemExit) and e.code == 143:
             raise
         notify(f"TTS ошибка: {e}")
+        traceback.print_exc()
         if android_url and not isinstance(e, AudioPostError):
             try:
                 post_status(android_url, "error")

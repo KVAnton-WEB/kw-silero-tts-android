@@ -21,16 +21,20 @@ import java.io.InputStream;
 import java.io.OutputStream;
 import java.nio.ByteBuffer;
 import java.nio.charset.StandardCharsets;
+import java.util.List;
 
-/** Конвертирует WAV из плеера в Opus (Ogg) и кладёт в «Загрузки» через MediaStore. */
+/** Конвертирует WAV-чанки плеера в один Opus (Ogg) и кладёт в «Загрузки» через MediaStore. */
 class OpusSaver {
-    static String save(Context ctx, InputStream wav, String displayName) throws IOException {
+    static String save(Context ctx, List<File> wavs, String displayName) throws IOException {
         if (Build.VERSION.SDK_INT < 29) {
             throw new IOException("сохранение Opus требует Android 10+");
         }
+        if (wavs == null || wavs.isEmpty()) {
+            throw new IOException("нет файлов для сохранения");
+        }
         File tmp = new File(ctx.getCacheDir(), "save_" + System.nanoTime() + ".opus");
         try {
-            encode(wav, tmp);
+            encode(wavs, tmp);
             ContentResolver cr = ctx.getContentResolver();
             ContentValues v = new ContentValues();
             v.put(MediaStore.MediaColumns.DISPLAY_NAME, displayName);
@@ -60,46 +64,77 @@ class OpusSaver {
         }
     }
 
-    private static void encode(InputStream wavIn, File outFile) throws IOException {
-        DataInputStream in = new DataInputStream(new BufferedInputStream(wavIn));
-        byte[] riff = new byte[12];
-        in.readFully(riff);
-        if (riff[0] != 'R' || riff[1] != 'I' || riff[2] != 'F' || riff[3] != 'F'
-                || riff[8] != 'W' || riff[9] != 'A' || riff[10] != 'V' || riff[11] != 'E') {
-            throw new IOException("файл не WAV");
-        }
-        int audioFormat = 0, channels = 0, sampleRate = 0, bits = 0;
-        long dataSize = -1;
-        while (dataSize < 0) {
-            byte[] id = new byte[4];
-            in.readFully(id);
-            long size = readIntLE(in) & 0xffffffffL;
-            String chunk = new String(id, StandardCharsets.US_ASCII);
-            if ("fmt ".equals(chunk)) {
-                if (size < 16 || size > 1024) throw new IOException("битый WAV");
-                byte[] fmt = new byte[(int) size];
-                in.readFully(fmt);
-                if ((size & 1) == 1) skipFully(in, 1);
-                audioFormat = (fmt[0] & 0xff) | ((fmt[1] & 0xff) << 8);
-                channels = (fmt[2] & 0xff) | ((fmt[3] & 0xff) << 8);
-                sampleRate = (fmt[4] & 0xff) | ((fmt[5] & 0xff) << 8)
-                        | ((fmt[6] & 0xff) << 16) | ((fmt[7] & 0xff) << 24);
-                bits = (fmt[14] & 0xff) | ((fmt[15] & 0xff) << 8);
-            } else if ("data".equals(chunk)) {
-                if (sampleRate == 0) throw new IOException("WAV без fmt");
-                dataSize = size;
-            } else {
-                skipFully(in, size + (size & 1));
+    private static final class WavReader {
+        DataInputStream in;
+        int channels;
+        int sampleRate;
+        long remaining;
+
+        void close() {
+            if (in != null) {
+                try { in.close(); } catch (Exception ignored) {}
+                in = null;
             }
         }
-        if (audioFormat != 1 || bits != 16 || sampleRate != 48000
-                || (channels != 1 && channels != 2)) {
-            throw new IOException("поддерживается только WAV 48 кГц 16 бит");
-        }
+    }
 
+    private static WavReader openWav(File file) throws IOException {
+        DataInputStream in = new DataInputStream(new BufferedInputStream(new FileInputStream(file)));
+        try {
+            byte[] riff = new byte[12];
+            in.readFully(riff);
+            if (riff[0] != 'R' || riff[1] != 'I' || riff[2] != 'F' || riff[3] != 'F'
+                    || riff[8] != 'W' || riff[9] != 'A' || riff[10] != 'V' || riff[11] != 'E') {
+                throw new IOException("файл не WAV");
+            }
+            int audioFormat = 0, channels = 0, sampleRate = 0, bits = 0;
+            long dataSize = -1;
+            while (dataSize < 0) {
+                byte[] id = new byte[4];
+                in.readFully(id);
+                long size = readIntLE(in) & 0xffffffffL;
+                String chunk = new String(id, StandardCharsets.US_ASCII);
+                if ("fmt ".equals(chunk)) {
+                    if (size < 16 || size > 1024) throw new IOException("битый WAV");
+                    byte[] fmt = new byte[(int) size];
+                    in.readFully(fmt);
+                    if ((size & 1) == 1) skipFully(in, 1);
+                    audioFormat = (fmt[0] & 0xff) | ((fmt[1] & 0xff) << 8);
+                    channels = (fmt[2] & 0xff) | ((fmt[3] & 0xff) << 8);
+                    sampleRate = (fmt[4] & 0xff) | ((fmt[5] & 0xff) << 8)
+                            | ((fmt[6] & 0xff) << 16) | ((fmt[7] & 0xff) << 24);
+                    bits = (fmt[14] & 0xff) | ((fmt[15] & 0xff) << 8);
+                } else if ("data".equals(chunk)) {
+                    if (sampleRate == 0) throw new IOException("WAV без fmt");
+                    dataSize = size;
+                } else {
+                    skipFully(in, size + (size & 1));
+                }
+            }
+            if (audioFormat != 1 || bits != 16 || sampleRate != 48000
+                    || (channels != 1 && channels != 2)) {
+                throw new IOException("поддерживается только WAV 48 кГц 16 бит");
+            }
+            WavReader w = new WavReader();
+            w.in = in;
+            w.channels = channels;
+            w.sampleRate = sampleRate;
+            w.remaining = dataSize == 0xffffffffL ? Long.MAX_VALUE : dataSize;
+            return w;
+        } catch (IOException e) {
+            try { in.close(); } catch (Exception ignored) {}
+            throw e;
+        }
+    }
+
+    private static void encode(List<File> wavs, File outFile) throws IOException {
         MediaCodec codec = null;
         MediaMuxer muxer = null;
+        WavReader current = null;
         try {
+            current = openWav(wavs.get(0));
+            int channels = current.channels;
+            int sampleRate = current.sampleRate;
             MediaFormat format = MediaFormat.createAudioFormat("audio/opus", sampleRate, channels);
             format.setInteger(MediaFormat.KEY_BIT_RATE, 48000);
             codec = MediaCodec.createEncoderByType("audio/opus");
@@ -109,9 +144,9 @@ class OpusSaver {
 
             MediaCodec.BufferInfo info = new MediaCodec.BufferInfo();
             byte[] pcm = new byte[8192];
-            long remaining = dataSize == 0xffffffffL ? Long.MAX_VALUE : dataSize;
             long samples = 0;
             int track = -1;
+            int nextFile = 1;
             boolean inputDone = false;
             while (true) {
                 if (!inputDone) {
@@ -120,9 +155,29 @@ class OpusSaver {
                         long pts = samples * 1000000L / sampleRate;
                         ByteBuffer buf = codec.getInputBuffer(inIdx);
                         if (buf == null) throw new IOException("нет входного буфера кодека");
-                        int want = (int) Math.min(Math.min(pcm.length, buf.remaining()), remaining);
-                        int n = want > 0 ? in.read(pcm, 0, want) : -1;
-                        if (n <= 0) {
+                        int n = -1;
+                        while (current != null) {
+                            int want = (int) Math.min(
+                                    Math.min(pcm.length, buf.remaining()), current.remaining);
+                            if (want > 0) {
+                                n = current.in.read(pcm, 0, want);
+                                if (n > 0) {
+                                    current.remaining -= n;
+                                    break;
+                                }
+                            }
+                            current.close();
+                            current = null;
+                            if (nextFile < wavs.size()) {
+                                current = openWav(wavs.get(nextFile++));
+                                if (current.channels != channels || current.sampleRate != sampleRate) {
+                                    current.close();
+                                    current = null;
+                                    throw new IOException("WAV-чанки разного формата");
+                                }
+                            }
+                        }
+                        if (current == null || n <= 0) {
                             codec.queueInputBuffer(inIdx, 0, 0, pts,
                                     MediaCodec.BUFFER_FLAG_END_OF_STREAM);
                             inputDone = true;
@@ -130,7 +185,6 @@ class OpusSaver {
                             buf.put(pcm, 0, n);
                             codec.queueInputBuffer(inIdx, 0, n, pts, 0);
                             samples += n / (2 * channels);
-                            remaining -= n;
                         }
                     }
                 }
@@ -160,6 +214,7 @@ class OpusSaver {
             muxer = null;
             if (outFile.length() == 0) throw new IOException("пустой Opus-файл");
         } finally {
+            if (current != null) current.close();
             if (codec != null) {
                 try { codec.stop(); } catch (Exception ignored) {}
                 try { codec.release(); } catch (Exception ignored) {}

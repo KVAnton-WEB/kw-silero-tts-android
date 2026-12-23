@@ -52,6 +52,8 @@ MODEL_PATH = os.path.join(HERE, "v5_6_ru.pt")
 SPEAKERS = ["aidar", "baya", "kseniya", "xenia", "eugene"]
 SR = 48000
 MAX_CHARS = 600
+STREAM_MIN_CHARS = 120
+STREAM_MAX_CHARS = 450
 PAUSE = 0.30           # пауза между фрагментами внутри абзаца, сек
 FORMATS = {"opus": "opus", "mp3": "mp3"}
 
@@ -191,17 +193,60 @@ def split_long(sentence, limit=MAX_CHARS):
     return [p for p in out if p]
 
 
-def split_paragraph_chunks(para):
+def split_paragraph_chunks(para, limit=MAX_CHARS):
     sentences = []
     for s in split_sentences(para):
-        sentences.extend(split_long(s))
+        sentences.extend(split_long(s, limit))
     chunks, cur = [], ""
     for s in sentences:
-        if cur and len(cur) + 1 + len(s) > MAX_CHARS:
+        if cur and len(cur) + 1 + len(s) > limit:
             chunks.append(cur)
             cur = s
         else:
             cur = f"{cur} {s}".strip()
+    if cur:
+        chunks.append(cur)
+    return chunks
+
+
+def split_stream_chunks(paragraphs, min_chars=STREAM_MIN_CHARS,
+                        max_chars=STREAM_MAX_CHARS,
+                        mid_pause=0.25, para_pause=0.35):
+    """Готовые абзацы -> чанки для потоковой озвучки.
+
+    Каждый чанк — список частей {"text", "pause"}; пауза пишется после части.
+    Чанк не длиннее max_chars, по возможности не короче min_chars; короткими
+    остаются только последний чанк и случай, когда следующая часть не влезает.
+    """
+    if min_chars <= 0 or max_chars < min_chars:
+        raise ValueError("нужно 0 < min_chars <= max_chars")
+    paras = [p for p in paragraphs if p and p.strip()]
+    parts = []
+    for pi, para in enumerate(paras):
+        sub = split_paragraph_chunks(para, max_chars)
+        for ci, text in enumerate(sub):
+            if ci < len(sub) - 1:
+                pause = mid_pause
+            elif pi < len(paras) - 1:
+                pause = para_pause
+            else:
+                pause = 0.0
+            parts.append({"text": text, "pause": pause})
+    chunks, cur, cur_len = [], [], 0
+    for part in parts:
+        text = part["text"].strip()
+        if not text:
+            continue
+        add = len(text) + (1 if cur else 0)
+        if cur and cur_len + add > max_chars:
+            chunks.append(cur)
+            cur, cur_len = [], 0
+            add = len(text)
+        cur.append({"text": text, "pause": part["pause"]})
+        cur_len += add
+        if cur_len >= min_chars:
+            chunks.append(cur)
+            cur, cur_len = [], 0
     if cur:
         chunks.append(cur)
     return chunks

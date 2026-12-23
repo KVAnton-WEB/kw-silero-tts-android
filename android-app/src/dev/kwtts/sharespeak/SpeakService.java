@@ -25,7 +25,6 @@ import android.widget.Toast;
 import java.io.BufferedInputStream;
 import java.io.ByteArrayOutputStream;
 import java.io.File;
-import java.io.FileInputStream;
 import java.io.FileOutputStream;
 import java.io.IOException;
 import java.io.OutputStream;
@@ -36,8 +35,11 @@ import java.net.Socket;
 import java.nio.charset.StandardCharsets;
 import java.security.SecureRandom;
 import java.text.SimpleDateFormat;
+import java.util.ArrayList;
 import java.util.Date;
+import java.util.List;
 import java.util.Locale;
+import java.util.TreeMap;
 import java.util.concurrent.Semaphore;
 
 public class SpeakService extends Service {
@@ -59,13 +61,12 @@ public class SpeakService extends Service {
     private static final String CUSTOM_RESTART = "restart";
     private static final String CUSTOM_SAVE = "save";
     private static final String CUSTOM_STOP = "stop";
-    private static final long MAX_AUDIO = 100L * 1024 * 1024;
+    private static final long MAX_CHUNK = 32L * 1024 * 1024;
 
     private final Handler main = new Handler(Looper.getMainLooper());
     private NotificationManager nm;
     private MediaPlayer player;
     private MediaSession session;
-    private File currentFile;
     private ServerSocket server;
     private int port = PORT;
     private volatile boolean serverRunning = true;
@@ -79,6 +80,12 @@ public class SpeakService extends Service {
     private String currentText = "";
     private boolean foreground = false;
     private boolean saving = false;
+    private volatile File chunkDir;
+    private File savingDir;
+    private final TreeMap<Integer, File> chunks = new TreeMap<>();
+    private int nextPlaySeq = 0;
+    private boolean synthesisDone = false;
+    private boolean saveRequested = false;
 
     private final Runnable progressTick = new Runnable() {
         @Override
@@ -101,6 +108,7 @@ public class SpeakService extends Service {
         nm.createNotificationChannel(ch);
         SecureRandom rnd = new SecureRandom();
         token = Long.toHexString(rnd.nextLong()) + Long.toHexString(rnd.nextLong());
+        purgeChunkDirs();
         startServer();
     }
 
@@ -159,9 +167,9 @@ public class SpeakService extends Service {
         return null;
     }
 
-    private int parseGen(String requestLine) {
+    private int parseIntParam(String requestLine, String name) {
         try {
-            String v = param(requestLine, "gen");
+            String v = param(requestLine, name);
             return v == null ? -1 : Integer.parseInt(v);
         } catch (Exception e) {
             return -1;
@@ -194,7 +202,7 @@ public class SpeakService extends Service {
             String[] reqParts = lines[0].split(" ");
             String method = reqParts.length > 0 ? reqParts[0] : "";
             String target = reqParts.length > 1 ? reqParts[1] : "";
-            int gen = parseGen(lines[0]);
+            int gen = parseIntParam(lines[0], "gen");
             if (gen < 0 || !token.equals(param(lines[0], "token"))) {
                 respond(s, "400 Bad Request");
                 return;
@@ -222,8 +230,29 @@ public class SpeakService extends Service {
                 respond(s, "200 OK");
                 return;
             }
-            if (!"POST".equals(method) || !target.startsWith("/audio?")) {
+            if (target.startsWith("/done")) {
+                if (!"POST".equals(method)) {
+                    respond(s, "400 Bad Request");
+                    return;
+                }
+                if (gen != generation) {
+                    respond(s, "409 Conflict");
+                    return;
+                }
+                final int g = gen;
+                main.post(() -> {
+                    if (g == generation) handleDone(g);
+                });
+                respond(s, "200 OK");
+                return;
+            }
+            if (!"POST".equals(method) || !target.startsWith("/chunk?")) {
                 respond(s, "404 Not Found");
+                return;
+            }
+            int seq = parseIntParam(lines[0], "seq");
+            if (seq < 0) {
+                respond(s, "400 Bad Request");
                 return;
             }
             long length = -1;
@@ -234,7 +263,7 @@ public class SpeakService extends Service {
                     catch (NumberFormatException ignored) {}
                 }
             }
-            if (length <= 0 || length > MAX_AUDIO) {
+            if (length <= 0 || length > MAX_CHUNK) {
                 respond(s, "400 Bad Request");
                 return;
             }
@@ -242,7 +271,12 @@ public class SpeakService extends Service {
                 respond(s, "409 Conflict");
                 return;
             }
-            tmp = new File(getCacheDir(), "speak_" + gen + "_" + System.nanoTime() + ".wav");
+            File dir = chunkDir;
+            if (dir == null || !dir.exists()) {
+                respond(s, "409 Conflict");
+                return;
+            }
+            tmp = new File(dir, String.format(Locale.US, "chunk_%06d.wav", seq));
             try (FileOutputStream out = new FileOutputStream(tmp)) {
                 byte[] buf = new byte[16384];
                 long left = length;
@@ -260,21 +294,17 @@ public class SpeakService extends Service {
             }
             final File done = tmp;
             tmp = null;
+            final int g = gen;
+            final int chunkSeq = seq;
             main.post(() -> {
-                if (gen == generation) {
-                    serverContactGen = gen;
-                    lastContactMs = SystemClock.elapsedRealtime();
-                    readyGen = gen;
-                }
-            });
-            respond(s, "200 OK");
-            main.post(() -> {
-                if (gen == generation) {
-                    startPlayback(done);
+                if (g == generation) {
+                    touchGen(g);
+                    acceptChunk(chunkSeq, done);
                 } else {
                     done.delete();
                 }
             });
+            respond(s, "200 OK");
         } catch (Exception e) {
             if (tmp != null) tmp.delete();
         } finally {
@@ -319,6 +349,7 @@ public class SpeakService extends Service {
         int gen = generation;
         currentText = text.trim();
         releasePlayer();
+        resetChunks(gen);
         Notification n = buildPreparingNotification();
         if (!foreground) {
             startForeground(NOTIF_ID, n);
@@ -339,6 +370,7 @@ public class SpeakService extends Service {
         if (g == generation) {
             serverContactGen = g;
             lastContactMs = SystemClock.elapsedRealtime();
+            acquireWakeLock();
         }
     }
 
@@ -361,7 +393,7 @@ public class SpeakService extends Service {
             public void run() {
                 if (watchGen != generation || readyGen == watchGen) return;
                 long now = SystemClock.elapsedRealtime();
-                long limit = serverContactGen == watchGen ? 90000L : 20000L;
+                long limit = serverContactGen == watchGen ? 180000L : 20000L;
                 if (now - lastContactMs >= limit) {
                     Toast.makeText(getApplicationContext(), "Нет связи с Termux", Toast.LENGTH_LONG).show();
                     stopEverything();
@@ -393,6 +425,9 @@ public class SpeakService extends Service {
                 .setOngoing(true)
                 .setVisibility(Notification.VISIBILITY_PRIVATE)
                 .addAction(new Notification.Action.Builder(
+                        Icon.createWithResource(this, android.R.drawable.ic_menu_save),
+                        "Сохранить файл", serviceIntent(ACTION_SAVE, REQ_SAVE)).build())
+                .addAction(new Notification.Action.Builder(
                         Icon.createWithResource(this, android.R.drawable.ic_menu_close_clear_cancel),
                         "Стоп", serviceIntent(ACTION_STOP, REQ_STOP)).build());
         return b.build();
@@ -419,119 +454,238 @@ public class SpeakService extends Service {
         }
     }
 
-    private void startPlayback(File file) {
-        releasePlayer();
-        currentFile = file;
+    private void resetChunks(int gen) {
+        chunks.clear();
+        nextPlaySeq = 0;
+        synthesisDone = false;
+        saveRequested = false;
+        File dir = new File(getCacheDir(), "speak_" + gen);
+        dir.mkdirs();
+        chunkDir = dir;
+        purgeChunkDirs();
+    }
+
+    private void purgeChunkDirs() {
+        File base = getCacheDir();
+        File[] files = base == null ? null : base.listFiles();
+        if (files == null) return;
+        File current = chunkDir;
+        File saving = savingDir;
+        for (File f : files) {
+            String name = f.getName();
+            if (!name.startsWith("speak_")) continue;
+            if (f.equals(current) || f.equals(saving)) continue;
+            deleteRec(f);
+        }
+    }
+
+    private void deleteRec(File f) {
+        if (f == null) return;
+        if (f.isDirectory()) {
+            File[] children = f.listFiles();
+            if (children != null) {
+                for (File child : children) deleteRec(child);
+            }
+        }
+        f.delete();
+    }
+
+    private void clearChunks() {
+        chunks.clear();
+        nextPlaySeq = 0;
+        synthesisDone = false;
+        saveRequested = false;
+        File dir = chunkDir;
+        chunkDir = null;
+        if (dir != null && !dir.equals(savingDir)) deleteRec(dir);
+        purgeChunkDirs();
+    }
+
+    private void acceptChunk(int seq, File file) {
+        chunks.put(seq, file);
+        if (player == null) playCurrentOrNext();
+    }
+
+    private void handleDone(int g) {
+        if (g != generation) return;
+        touchGen(g);
+        synthesisDone = true;
+        readyGen = g;
+        if (saveRequested) {
+            saveRequested = false;
+            startSaveInternal();
+        }
+        if (player == null) playCurrentOrNext();
+    }
+
+    private void ensureSession() {
+        if (session != null) return;
+        MediaSession s = new MediaSession(this, "SpeakService");
+        session = s;
+        s.setCallback(new MediaSession.Callback() {
+            @Override public void onPlay() {
+                if (player != null && !player.isPlaying()) {
+                    player.start();
+                    updatePlayingState(PlaybackState.STATE_PLAYING);
+                    main.removeCallbacks(progressTick);
+                    main.postDelayed(progressTick, 1000);
+                } else if (player == null && synthesisDone && !chunks.isEmpty()) {
+                    restartPlayback();
+                }
+            }
+            @Override public void onPause() {
+                if (player != null && player.isPlaying()) {
+                    player.pause();
+                    main.removeCallbacks(progressTick);
+                    updatePlayingState(PlaybackState.STATE_PAUSED);
+                }
+            }
+            @Override public void onStop() { stopEverything(); }
+            @Override public void onCustomAction(String action, Bundle extras) {
+                if (CUSTOM_RESTART.equals(action)) {
+                    restartPlayback();
+                } else if (CUSTOM_SAVE.equals(action)) {
+                    saveCurrent();
+                } else if (CUSTOM_STOP.equals(action)) {
+                    stopEverything();
+                }
+            }
+            @Override public void onSeekTo(long pos) {
+                if (player != null) {
+                    player.seekTo((int) pos);
+                    updatePlayingState(player.isPlaying()
+                            ? PlaybackState.STATE_PLAYING : PlaybackState.STATE_PAUSED);
+                }
+            }
+        });
+        s.setActive(true);
+    }
+
+    private void playCurrentOrNext() {
+        if (player != null) return;
+        File file = chunks.get(nextPlaySeq);
+        if (file == null) {
+            if (synthesisDone) {
+                finishQueue();
+            } else {
+                updatePlayingState(PlaybackState.STATE_BUFFERING);
+            }
+            return;
+        }
+        if (!file.exists()) {
+            nextPlaySeq++;
+            main.post(this::playCurrentOrNext);
+            return;
+        }
+        MediaPlayer mp = new MediaPlayer();
         try {
-            MediaPlayer mp = new MediaPlayer();
+            ensureSession();
             mp.setAudioAttributes(new AudioAttributes.Builder()
                     .setUsage(AudioAttributes.USAGE_MEDIA)
                     .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH)
                     .build());
             mp.setDataSource(file.getAbsolutePath());
             mp.prepare();
+            final int seq = nextPlaySeq;
             player = mp;
             final int dur = mp.getDuration();
-            mp.setOnCompletionListener(m -> finishPlayback());
-            mp.setOnErrorListener((m, what, extra) -> { finishPlayback(); return true; });
-
-            MediaSession s = new MediaSession(this, "SpeakService");
-            session = s;
-            s.setCallback(new MediaSession.Callback() {
-                @Override public void onPlay() {
-                    if (player != null && !player.isPlaying()) {
-                        player.start();
-                        updatePlayingState(PlaybackState.STATE_PLAYING);
-                        main.postDelayed(progressTick, 1000);
-                    }
-                }
-                @Override public void onPause() {
-                    if (player != null && player.isPlaying()) {
-                        player.pause();
-                        main.removeCallbacks(progressTick);
-                        updatePlayingState(PlaybackState.STATE_PAUSED);
-                    }
-                }
-                @Override public void onStop() { finishPlayback(); }
-                @Override public void onCustomAction(String action, Bundle extras) {
-                    if (CUSTOM_RESTART.equals(action)) {
-                        restartPlayback();
-                    } else if (CUSTOM_SAVE.equals(action)) {
-                        saveCurrent();
-                    } else if (CUSTOM_STOP.equals(action)) {
-                        finishPlayback();
-                    }
-                }
-                @Override public void onSeekTo(long pos) {
-                    if (player != null) {
-                        player.seekTo((int) pos);
-                        updatePlayingState(player.isPlaying()
-                                ? PlaybackState.STATE_PLAYING : PlaybackState.STATE_PAUSED);
-                    }
-                }
+            mp.setOnCompletionListener(m -> {
+                if (player != m) return;
+                releasePlayerOnly();
+                nextPlaySeq = seq + 1;
+                playCurrentOrNext();
             });
-            s.setMetadata(new MediaMetadata.Builder()
+            mp.setOnErrorListener((m, what, extra) -> {
+                Log.e(TAG, "player error " + what + "/" + extra + " seq=" + seq);
+                if (player == m) {
+                    releasePlayerOnly();
+                    nextPlaySeq = seq + 1;
+                    main.post(this::playCurrentOrNext);
+                }
+                return true;
+            });
+            session.setMetadata(new MediaMetadata.Builder()
                     .putString(MediaMetadata.METADATA_KEY_TITLE, "Озвучивание")
                     .putString(MediaMetadata.METADATA_KEY_ARTIST, "Silero TTS")
                     .putLong(MediaMetadata.METADATA_KEY_DURATION, dur)
                     .build());
-            s.setActive(true);
             mp.start();
             updatePlayingState(PlaybackState.STATE_PLAYING);
+            main.removeCallbacks(progressTick);
             main.postDelayed(progressTick, 1000);
         } catch (Exception e) {
-            if (file.exists()) file.delete();
-            releasePlayer();
-            releaseWakeLock();
-            generation++;
-            foreground = false;
-            stopForeground(true);
-            nm.cancel(NOTIF_ID);
-            stopSelf();
+            Log.e(TAG, "play chunk failed seq=" + nextPlaySeq, e);
+            try { mp.release(); } catch (Exception ignored) {}
+            player = null;
+            nextPlaySeq++;
+            main.post(this::playCurrentOrNext);
         }
     }
 
+    private void finishQueue() {
+        releasePlayerOnly();
+        releaseWakeLock();
+        if (saveRequested) {
+            saveRequested = false;
+            startSaveInternal();
+        }
+        updatePlayingState(PlaybackState.STATE_NONE);
+    }
+
     private void updatePlayingState(int state) {
-        if (player == null || session == null) return;
+        ensureSession();
         int pos = 0, dur = 0;
-        try {
-            pos = player.getCurrentPosition();
-            dur = player.getDuration();
-        } catch (Exception ignored) {}
+        if (player != null) {
+            try {
+                pos = player.getCurrentPosition();
+                dur = player.getDuration();
+            } catch (Exception ignored) {}
+        }
+        boolean playing = state == PlaybackState.STATE_PLAYING;
+        boolean hasPlayer = player != null;
+        long actions = PlaybackState.ACTION_PLAY | PlaybackState.ACTION_PAUSE
+                | PlaybackState.ACTION_PLAY_PAUSE | PlaybackState.ACTION_STOP;
+        if (hasPlayer) actions |= PlaybackState.ACTION_SEEK_TO;
         PlaybackState.Builder pb = new PlaybackState.Builder()
-                .setActions(PlaybackState.ACTION_PLAY | PlaybackState.ACTION_PAUSE
-                        | PlaybackState.ACTION_PLAY_PAUSE | PlaybackState.ACTION_STOP
-                        | PlaybackState.ACTION_SEEK_TO)
+                .setActions(actions)
                 .addCustomAction(new PlaybackState.CustomAction.Builder(
                         CUSTOM_RESTART, "Заново", android.R.drawable.ic_media_previous).build())
                 .addCustomAction(new PlaybackState.CustomAction.Builder(
                         CUSTOM_SAVE, "Сохранить файл", android.R.drawable.ic_menu_save).build())
                 .addCustomAction(new PlaybackState.CustomAction.Builder(
                         CUSTOM_STOP, "Стоп", android.R.drawable.ic_menu_close_clear_cancel).build())
-                .setState(state, pos, state == PlaybackState.STATE_PLAYING ? 1.0f : 0.0f);
+                .setState(state, pos, playing ? 1.0f : 0.0f);
         session.setPlaybackState(pb.build());
 
-        boolean playing = state == PlaybackState.STATE_PLAYING;
         PendingIntent toggle = serviceIntent(ACTION_TOGGLE, REQ_TOGGLE);
         PendingIntent stop = serviceIntent(ACTION_STOP, REQ_STOP);
         PendingIntent restart = serviceIntent(ACTION_RESTART, REQ_RESTART);
         PendingIntent save = serviceIntent(ACTION_SAVE, REQ_SAVE);
+        boolean done = synthesisDone && !hasPlayer;
+        String title = done ? "Озвучено" : "Озвучивание";
+        String text;
+        if (hasPlayer) text = snippet();
+        else if (done) text = "Сохранить в Opus или закрыть";
+        else text = "Ожидание синтеза…";
+
         Notification.Builder b = new Notification.Builder(this, CHANNEL)
                 .setSmallIcon(android.R.drawable.ic_btn_speak_now)
-                .setContentTitle("Озвучивание")
-                .setContentText(snippet())
+                .setContentTitle(title)
+                .setContentText(text)
                 .setOnlyAlertOnce(true)
                 .setOngoing(true)
                 .setVisibility(Notification.VISIBILITY_PRIVATE)
-                .setDeleteIntent(stop)
-                .addAction(new Notification.Action.Builder(
-                        Icon.createWithResource(this, playing
-                                ? android.R.drawable.ic_media_pause
-                                : android.R.drawable.ic_media_play),
-                        playing ? "Пауза" : "Продолжить", toggle).build())
-                .addAction(new Notification.Action.Builder(
-                        Icon.createWithResource(this, android.R.drawable.ic_media_previous),
-                        "Заново", restart).build())
+                .setDeleteIntent(stop);
+        if (hasPlayer) {
+            b.addAction(new Notification.Action.Builder(
+                    Icon.createWithResource(this, playing
+                            ? android.R.drawable.ic_media_pause
+                            : android.R.drawable.ic_media_play),
+                    playing ? "Пауза" : "Продолжить", toggle).build());
+        }
+        b.addAction(new Notification.Action.Builder(
+                Icon.createWithResource(this, android.R.drawable.ic_media_previous),
+                "Заново", restart).build())
                 .addAction(new Notification.Action.Builder(
                         Icon.createWithResource(this, android.R.drawable.ic_menu_save),
                         "Сохранить файл", save).build())
@@ -541,7 +695,7 @@ public class SpeakService extends Service {
                 .setStyle(new Notification.MediaStyle()
                         .setMediaSession(session.getSessionToken())
                         .setShowActionsInCompactView(0, 1, 2));
-        if (dur > 0) {
+        if (hasPlayer && dur > 0) {
             b.setProgress(dur, pos, false);
         }
         Notification n = b.build();
@@ -562,76 +716,80 @@ public class SpeakService extends Service {
         } else {
             player.start();
             updatePlayingState(PlaybackState.STATE_PLAYING);
+            main.removeCallbacks(progressTick);
             main.postDelayed(progressTick, 1000);
         }
     }
 
     private void restartPlayback() {
-        if (player == null) return;
-        try {
-            player.seekTo(0);
-            if (!player.isPlaying()) player.start();
-        } catch (Exception e) {
-            return;
-        }
-        main.removeCallbacks(progressTick);
-        updatePlayingState(PlaybackState.STATE_PLAYING);
-        main.postDelayed(progressTick, 1000);
+        if (chunks.isEmpty()) return;
+        releasePlayerOnly();
+        nextPlaySeq = 0;
+        playCurrentOrNext();
     }
 
     private void saveCurrent() {
-        File file = currentFile;
-        if (file == null || !file.exists()) {
-            Toast.makeText(getApplicationContext(), "Нет файла для сохранения", Toast.LENGTH_SHORT).show();
-            return;
-        }
         if (saving) {
             Toast.makeText(getApplicationContext(), "Уже сохраняю…", Toast.LENGTH_SHORT).show();
             return;
         }
-        final FileInputStream in;
-        try {
-            // открытый fd переживёт удаление файла при завершении воспроизведения
-            in = new FileInputStream(file);
-        } catch (IOException e) {
-            Toast.makeText(getApplicationContext(), "Ошибка: " + e.getMessage(), Toast.LENGTH_SHORT).show();
+        if (chunkDir == null) {
+            Toast.makeText(getApplicationContext(), "Нет файла для сохранения", Toast.LENGTH_SHORT).show();
             return;
         }
+        if (!synthesisDone) {
+            saveRequested = true;
+            Toast.makeText(getApplicationContext(), "Сохраню, когда озвучится весь буфер", Toast.LENGTH_SHORT).show();
+            return;
+        }
+        startSaveInternal();
+    }
+
+    private void startSaveInternal() {
+        if (saving) return;
+        List<File> files = new ArrayList<>(chunks.values());
+        if (files.isEmpty()) {
+            Toast.makeText(getApplicationContext(), "Нет файла для сохранения", Toast.LENGTH_SHORT).show();
+            return;
+        }
+        final List<File> snapshot = new ArrayList<>(files);
         saving = true;
+        savingDir = chunkDir;
+        final Context app = getApplicationContext();
         final String name = "ozvuchka_" + new SimpleDateFormat("yyyyMMdd_HHmmss", Locale.US)
                 .format(new Date()) + ".opus";
-        Toast.makeText(getApplicationContext(), "Сохраняю в Opus…", Toast.LENGTH_SHORT).show();
-        final Context app = getApplicationContext();
+        Toast.makeText(app, "Сохраняю в Opus…", Toast.LENGTH_SHORT).show();
         new Thread(() -> {
             String msg;
             try {
-                OpusSaver.save(app, in, name);
+                OpusSaver.save(app, snapshot, name);
                 msg = "Сохранено в Загрузки: " + name;
             } catch (Exception e) {
                 Log.e(TAG, "save opus failed", e);
                 msg = "Не удалось сохранить: " + e.getMessage();
-            } finally {
-                try { in.close(); } catch (Exception ignored) {}
             }
             final String result = msg;
             main.post(() -> {
                 saving = false;
+                File dir = savingDir;
+                savingDir = null;
+                if (dir != null && !dir.equals(chunkDir)) deleteRec(dir);
                 Toast.makeText(app, result, Toast.LENGTH_LONG).show();
             });
         }, "opus-save").start();
     }
 
-    private void releasePlayer() {
+    private void releasePlayerOnly() {
         main.removeCallbacks(progressTick);
         if (player != null) {
             try { player.stop(); } catch (Exception ignored) {}
             try { player.release(); } catch (Exception ignored) {}
             player = null;
         }
-        if (currentFile != null) {
-            currentFile.delete();
-            currentFile = null;
-        }
+    }
+
+    private void releasePlayer() {
+        releasePlayerOnly();
         if (session != null) {
             try { session.setActive(false); } catch (Exception ignored) {}
             try { session.release(); } catch (Exception ignored) {}
@@ -639,20 +797,11 @@ public class SpeakService extends Service {
         }
     }
 
-    private void finishPlayback() {
-        releasePlayer();
-        releaseWakeLock();
-        generation++;
-        foreground = false;
-        stopForeground(true);
-        nm.cancel(NOTIF_ID);
-        stopSelf();
-    }
-
     private void stopEverything() {
         generation++;
         releasePlayer();
         releaseWakeLock();
+        clearChunks();
         foreground = false;
         stopForeground(true);
         nm.cancel(NOTIF_ID);
@@ -666,6 +815,7 @@ public class SpeakService extends Service {
         try { if (server != null) server.close(); } catch (Exception ignored) {}
         releasePlayer();
         releaseWakeLock();
+        clearChunks();
         super.onDestroy();
     }
 
