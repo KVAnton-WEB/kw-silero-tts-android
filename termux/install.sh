@@ -11,14 +11,14 @@ export DEBIAN_FRONTEND=noninteractive
 export PIP_CACHE_DIR="$HOME/.cache/pip"
 mkdir -p "$TMPDIR" "$PIP_CACHE_DIR"
 
-echo "[1/4] apt: python, python-pip, ffmpeg, openblas, numpy, termux-api"
+echo "[1/4] apt: python, python-pip, openblas, numpy, termux-api"
 apt-get update -qq
-# репозиторий Termux новее закреплённого bootstrap (libc++): обновляем базу до установки ffmpeg
+# репозиторий Termux новее закреплённого bootstrap (libc++): обновляем базу до установки пакетов
 apt-get -o Dpkg::Options::=--force-confdef \
         -o Dpkg::Options::=--force-confold upgrade -y
 apt-get -o Dpkg::Options::=--force-confdef \
         -o Dpkg::Options::=--force-confold \
-        install -y python python-pip ffmpeg libopenblas python-numpy termux-api
+        install -y python python-pip libopenblas python-numpy termux-api
 
 echo "[2/4] PyTorch 2.15.0 (community wheel для Termux Android arm64)"
 TORCH_URL="https://github.com/nsyhykui/python_wheels_for_termux/releases/download/wheels-torch/torch-2.15.0-cp314-cp314-android_24_arm64_v8a.whl"

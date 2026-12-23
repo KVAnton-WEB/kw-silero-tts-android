@@ -29,7 +29,14 @@ fi
 
 # в фоне (из шары) вывод некуда показать — пишем в лог
 if [ ! -t 1 ]; then
-    exec >> "$DIR/speak.log" 2>&1
+    LOG="$DIR/speak.log"
+    if [ -f "$LOG" ] && [ "$(wc -c < "$LOG" 2>/dev/null || echo 0)" -gt 262144 ]; then
+        if tail -c 65536 "$LOG" > "$LOG.tmp" 2>/dev/null; then
+            cat "$LOG.tmp" > "$LOG"
+            rm -f "$LOG.tmp"
+        fi
+    fi
+    exec >> "$LOG" 2>&1
     echo "=== $(date '+%F %T') ==="
 fi
 

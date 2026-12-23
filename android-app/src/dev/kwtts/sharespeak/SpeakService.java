@@ -7,10 +7,12 @@ import android.app.PendingIntent;
 import android.app.Service;
 import android.content.Context;
 import android.content.Intent;
+import android.content.SharedPreferences;
 import android.graphics.drawable.Icon;
 import android.media.AudioAttributes;
 import android.media.MediaMetadata;
 import android.media.MediaPlayer;
+import android.media.PlaybackParams;
 import android.media.session.MediaSession;
 import android.media.session.PlaybackState;
 import android.os.Bundle;
@@ -36,9 +38,12 @@ import java.nio.charset.StandardCharsets;
 import java.security.SecureRandom;
 import java.text.SimpleDateFormat;
 import java.util.ArrayList;
+import java.util.Collections;
 import java.util.Date;
+import java.util.HashSet;
 import java.util.List;
 import java.util.Locale;
+import java.util.Set;
 import java.util.TreeMap;
 import java.util.concurrent.Semaphore;
 
@@ -54,6 +59,14 @@ public class SpeakService extends Service {
     private static final int PORT = 38471;
     private static final int NOTIF_ID = 4250;
     private static final String CHANNEL = "speak_playback";
+    static final String PREFS = "tts_prefs";
+    static final String PREF_VOICE = "voice";
+    static final String PREF_SPEED = "speed";
+    static final String DEFAULT_VOICE = "xenia";
+    static final float DEFAULT_SPEED = 1.0f;
+    static final String[] VOICES = {"aidar", "baya", "kseniya", "xenia", "eugene"};
+    static final String[] SPEED_LABELS = {"0.75×", "1.0×", "1.25×", "1.5×"};
+    static final float[] SPEEDS = {0.75f, 1.0f, 1.25f, 1.5f};
     private static final int REQ_TOGGLE = 1;
     private static final int REQ_STOP = 2;
     private static final int REQ_RESTART = 3;
@@ -62,6 +75,8 @@ public class SpeakService extends Service {
     private static final String CUSTOM_SAVE = "save";
     private static final String CUSTOM_STOP = "stop";
     private static final long MAX_CHUNK = 32L * 1024 * 1024;
+    private static final Set<File> ACTIVE_SAVES =
+            Collections.synchronizedSet(new HashSet<File>());
 
     private final Handler main = new Handler(Looper.getMainLooper());
     private NotificationManager nm;
@@ -78,14 +93,17 @@ public class SpeakService extends Service {
     private PowerManager.WakeLock wakeLock;
     private final Semaphore clientSlots = new Semaphore(4);
     private String currentText = "";
+    private String snippetText = "";
     private boolean foreground = false;
     private boolean saving = false;
+    private boolean stopPending = false;
     private volatile File chunkDir;
     private File savingDir;
     private final TreeMap<Integer, File> chunks = new TreeMap<>();
     private int nextPlaySeq = 0;
     private boolean synthesisDone = false;
     private boolean saveRequested = false;
+    private float playbackSpeed = DEFAULT_SPEED;
 
     private final Runnable progressTick = new Runnable() {
         @Override
@@ -346,8 +364,13 @@ public class SpeakService extends Service {
             return START_NOT_STICKY;
         }
         generation++;
+        stopPending = false;
         int gen = generation;
         currentText = text.trim();
+        snippetText = makeSnippet(currentText);
+        SharedPreferences prefs = getSharedPreferences(PREFS, MODE_PRIVATE);
+        String voice = readVoice(prefs);
+        playbackSpeed = readSpeed(prefs);
         releasePlayer();
         resetChunks(gen);
         Notification n = buildPreparingNotification();
@@ -362,7 +385,7 @@ public class SpeakService extends Service {
         lastContactMs = SystemClock.elapsedRealtime();
         acquireWakeLock();
         scheduleWatchdog(gen);
-        startTermux(currentText, gen);
+        startTermux(currentText, gen, voice);
         return START_NOT_STICKY;
     }
 
@@ -404,8 +427,8 @@ public class SpeakService extends Service {
         }, 10000);
     }
 
-    private String snippet() {
-        String s = currentText.replaceAll("\\s+", " ").trim();
+    private static String makeSnippet(String text) {
+        String s = text.replaceAll("\\s+", " ").trim();
         if (s.length() > 90) s = s.substring(0, 90) + "…";
         return s;
     }
@@ -418,28 +441,52 @@ public class SpeakService extends Service {
 
     private Notification buildPreparingNotification() {
         Notification.Builder b = new Notification.Builder(this, CHANNEL)
-                .setSmallIcon(android.R.drawable.ic_btn_speak_now)
+                .setSmallIcon(R.drawable.ic_record_voice_over)
                 .setContentTitle("Озвучивание")
                 .setContentText("Подготовка…")
                 .setOnlyAlertOnce(true)
                 .setOngoing(true)
                 .setVisibility(Notification.VISIBILITY_PRIVATE)
                 .addAction(new Notification.Action.Builder(
-                        Icon.createWithResource(this, android.R.drawable.ic_menu_save),
+                        Icon.createWithResource(this, R.drawable.ic_download),
                         "Сохранить файл", serviceIntent(ACTION_SAVE, REQ_SAVE)).build())
                 .addAction(new Notification.Action.Builder(
-                        Icon.createWithResource(this, android.R.drawable.ic_menu_close_clear_cancel),
+                        Icon.createWithResource(this, R.drawable.ic_stop),
                         "Стоп", serviceIntent(ACTION_STOP, REQ_STOP)).build());
         return b.build();
     }
 
-    private void startTermux(String text, int gen) {
+    private Notification buildSavingNotification() {
+        return new Notification.Builder(this, CHANNEL)
+                .setSmallIcon(R.drawable.ic_record_voice_over)
+                .setContentTitle("Озвучивание")
+                .setContentText("Сохранение в Opus…")
+                .setOnlyAlertOnce(true)
+                .setOngoing(true)
+                .setVisibility(Notification.VISIBILITY_PRIVATE)
+                .build();
+    }
+
+    static String readVoice(SharedPreferences prefs) {
+        String v = prefs.getString(PREF_VOICE, DEFAULT_VOICE);
+        for (String s : VOICES) if (s.equals(v)) return v;
+        return DEFAULT_VOICE;
+    }
+
+    static float readSpeed(SharedPreferences prefs) {
+        float v = prefs.getFloat(PREF_SPEED, DEFAULT_SPEED);
+        for (float allowed : SPEEDS) if (Math.abs(allowed - v) < 0.001f) return allowed;
+        return DEFAULT_SPEED;
+    }
+
+    private void startTermux(String text, int gen, String voice) {
         Intent i = new Intent();
         i.setClassName("com.termux", "com.termux.app.RunCommandService");
         i.setAction("com.termux.RUN_COMMAND");
         i.putExtra("com.termux.RUN_COMMAND_PATH", "/data/data/com.termux/files/usr/bin/bash");
         i.putExtra("com.termux.RUN_COMMAND_ARGUMENTS", new String[]{
                 "/data/data/com.termux/files/home/tts/share-speak.sh",
+                "--voice", voice,
                 "--android-url", "http://127.0.0.1:" + port + "/audio?gen=" + gen + "&token=" + token});
         i.putExtra("com.termux.RUN_COMMAND_WORKDIR", "/data/data/com.termux/files/home/tts");
         i.putExtra("com.termux.RUN_COMMAND_BACKGROUND", true);
@@ -474,7 +521,7 @@ public class SpeakService extends Service {
         for (File f : files) {
             String name = f.getName();
             if (!name.startsWith("speak_")) continue;
-            if (f.equals(current) || f.equals(saving)) continue;
+            if (f.equals(current) || f.equals(saving) || ACTIVE_SAVES.contains(f)) continue;
             deleteRec(f);
         }
     }
@@ -497,7 +544,7 @@ public class SpeakService extends Service {
         saveRequested = false;
         File dir = chunkDir;
         chunkDir = null;
-        if (dir != null && !dir.equals(savingDir)) deleteRec(dir);
+        if (dir != null && !dir.equals(savingDir) && !ACTIVE_SAVES.contains(dir)) deleteRec(dir);
         purgeChunkDirs();
     }
 
@@ -610,6 +657,7 @@ public class SpeakService extends Service {
                     .putLong(MediaMetadata.METADATA_KEY_DURATION, dur)
                     .build());
             mp.start();
+            applySpeed(mp);
             updatePlayingState(PlaybackState.STATE_PLAYING);
             main.removeCallbacks(progressTick);
             main.postDelayed(progressTick, 1000);
@@ -619,6 +667,17 @@ public class SpeakService extends Service {
             player = null;
             nextPlaySeq++;
             main.post(this::playCurrentOrNext);
+        }
+    }
+
+    private void applySpeed(MediaPlayer mp) {
+        if (playbackSpeed == 1.0f) return;
+        try {
+            PlaybackParams params = mp.getPlaybackParams();
+            if (params == null) params = new PlaybackParams();
+            mp.setPlaybackParams(params.setSpeed(playbackSpeed));
+        } catch (Exception e) {
+            Log.w(TAG, "setPlaybackParams failed", e);
         }
     }
 
@@ -649,12 +708,12 @@ public class SpeakService extends Service {
         PlaybackState.Builder pb = new PlaybackState.Builder()
                 .setActions(actions)
                 .addCustomAction(new PlaybackState.CustomAction.Builder(
-                        CUSTOM_RESTART, "Заново", android.R.drawable.ic_media_previous).build())
+                        CUSTOM_RESTART, "Заново", R.drawable.ic_replay).build())
                 .addCustomAction(new PlaybackState.CustomAction.Builder(
-                        CUSTOM_SAVE, "Сохранить файл", android.R.drawable.ic_menu_save).build())
+                        CUSTOM_SAVE, "Сохранить файл", R.drawable.ic_download).build())
                 .addCustomAction(new PlaybackState.CustomAction.Builder(
-                        CUSTOM_STOP, "Стоп", android.R.drawable.ic_menu_close_clear_cancel).build())
-                .setState(state, pos, playing ? 1.0f : 0.0f);
+                        CUSTOM_STOP, "Стоп", R.drawable.ic_stop).build())
+                .setState(state, pos, playing ? playbackSpeed : 0.0f);
         session.setPlaybackState(pb.build());
 
         PendingIntent toggle = serviceIntent(ACTION_TOGGLE, REQ_TOGGLE);
@@ -664,12 +723,12 @@ public class SpeakService extends Service {
         boolean done = synthesisDone && !hasPlayer;
         String title = done ? "Озвучено" : "Озвучивание";
         String text;
-        if (hasPlayer) text = snippet();
+        if (hasPlayer) text = snippetText;
         else if (done) text = "Сохранить в Opus или закрыть";
         else text = "Ожидание синтеза…";
 
         Notification.Builder b = new Notification.Builder(this, CHANNEL)
-                .setSmallIcon(android.R.drawable.ic_btn_speak_now)
+                .setSmallIcon(R.drawable.ic_record_voice_over)
                 .setContentTitle(title)
                 .setContentText(text)
                 .setOnlyAlertOnce(true)
@@ -679,18 +738,18 @@ public class SpeakService extends Service {
         if (hasPlayer) {
             b.addAction(new Notification.Action.Builder(
                     Icon.createWithResource(this, playing
-                            ? android.R.drawable.ic_media_pause
-                            : android.R.drawable.ic_media_play),
+                            ? R.drawable.ic_pause
+                            : R.drawable.ic_play_arrow),
                     playing ? "Пауза" : "Продолжить", toggle).build());
         }
         b.addAction(new Notification.Action.Builder(
-                Icon.createWithResource(this, android.R.drawable.ic_media_previous),
+                Icon.createWithResource(this, R.drawable.ic_replay),
                 "Заново", restart).build())
                 .addAction(new Notification.Action.Builder(
-                        Icon.createWithResource(this, android.R.drawable.ic_menu_save),
+                        Icon.createWithResource(this, R.drawable.ic_download),
                         "Сохранить файл", save).build())
                 .addAction(new Notification.Action.Builder(
-                        Icon.createWithResource(this, android.R.drawable.ic_menu_close_clear_cancel),
+                        Icon.createWithResource(this, R.drawable.ic_stop),
                         "Стоп", stop).build())
                 .setStyle(new Notification.MediaStyle()
                         .setMediaSession(session.getSessionToken())
@@ -754,7 +813,9 @@ public class SpeakService extends Service {
         }
         final List<File> snapshot = new ArrayList<>(files);
         saving = true;
-        savingDir = chunkDir;
+        final File dirForSave = chunkDir;
+        savingDir = dirForSave;
+        if (dirForSave != null) ACTIVE_SAVES.add(dirForSave);
         final Context app = getApplicationContext();
         final String name = "ozvuchka_" + new SimpleDateFormat("yyyyMMdd_HHmmss", Locale.US)
                 .format(new Date()) + ".opus";
@@ -773,8 +834,16 @@ public class SpeakService extends Service {
                 saving = false;
                 File dir = savingDir;
                 savingDir = null;
-                if (dir != null && !dir.equals(chunkDir)) deleteRec(dir);
+                if (dir != null) {
+                    ACTIVE_SAVES.remove(dir);
+                    if (!dir.equals(chunkDir)) deleteRec(dir);
+                }
                 Toast.makeText(app, result, Toast.LENGTH_LONG).show();
+                if (stopPending) {
+                    stopPending = false;
+                    releaseWakeLock();
+                    stopServiceNow();
+                }
             });
         }, "opus-save").start();
     }
@@ -800,8 +869,23 @@ public class SpeakService extends Service {
     private void stopEverything() {
         generation++;
         releasePlayer();
-        releaseWakeLock();
         clearChunks();
+        if (saving) {
+            stopPending = true;
+            Notification n = buildSavingNotification();
+            if (!foreground) {
+                startForeground(NOTIF_ID, n);
+                foreground = true;
+            } else {
+                nm.notify(NOTIF_ID, n);
+            }
+            return;
+        }
+        releaseWakeLock();
+        stopServiceNow();
+    }
+
+    private void stopServiceNow() {
         foreground = false;
         stopForeground(true);
         nm.cancel(NOTIF_ID);

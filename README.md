@@ -3,20 +3,22 @@
 Локальный офлайн-синтез речи **Silero v5.6 (`v5_6_ru.pt`)** на Android без Google-сервисов и без облака:
 
 - нативный голос Silero (не Piper и не системный TTS);
-- один голос (по умолчанию `xenia`, можно выбрать `aidar`, `baya`, `kseniya`, `eugene`);
-- нормализация русского текста через `ru-normalizr` (числа, даты, единицы, сокращения, телефоны, URL) с фолбэком на старый `tts_prep`;
+- пять голосов Silero (`xenia` по умолчанию, выбор — в ярлыке «Настройки»: `aidar`, `baya`, `kseniya`, `xenia`, `eugene`);
+- нормализация русского текста через `ru-normalizr` (числа, даты, единицы, сокращения, телефоны, URL);
 - озвучка **буфера обмена** по ярлыку (для Telegram, заметок и т. п.);
 - озвучка **расшаренного текста** через «Поделиться → Озвучить (Termux)»;
-- **потоковая озвучка**: текст режется на чанки по предложениям (120–450 символов), каждый чанк синтезируется и сразу отправляется в плеер — первый звук не ждёт весь большой текст, чанки играют последовательно;
+- **потоковая озвучка**: первый чанк — первое предложение (до 120 символов), следующие — крупные (120–450 символов), каждый чанк синтезируется и сразу отправляется в плеер — первый звук не ждёт весь большой текст, чанки играют последовательно;
 - системный медиаплеер в шторке: прогресс, пауза/продолжить, заново, стоп, сохранение всех чанков в один Opus в «Загрузки», кнопка на наушниках;
+- скорость воспроизведения 0.75/1.0/1.25/1.5× без пересинтеза (выбор в «Настройках»);
 - отдельный ярлык **«Стоп озвучка»**;
+- современные векторные иконки Material Symbols Rounded (единый стиль для приложения, уведомлений и ярлыков);
 - всё работает офлайн (после установки зависимостей), сеть нужна только для первоначальной установки.
 
 Проверено на: HUAWEI KLE-LX9 (Kirin, arm64), Android 12 (API 31).
 
 ## Быстрый старт на новом телефоне
 
-Требования к компьютеру: Linux/macOS, `bash`, `adb`, `curl`, `unzip`, `zip`, `sha256sum` (или `shasum` на macOS).
+Требования к компьютеру: Linux/macOS для `setup.sh`; для пересборки APK через `build-apk.sh` нужен Linux x86_64. Также нужны `bash`, `adb`, `curl`, `unzip`, `zip`, `sha256sum` (или `shasum` на macOS).
 
 На телефоне: включить «Для разработчиков» → «Отладка по USB», подключить USB-кабель, подтвердить доступ на экране телефона. Экран лучше разблокировать.
 
@@ -31,9 +33,17 @@ chmod +x setup.sh build-apk.sh termux/*.sh termux/*.py
 1. Скачает в `.cache/`: Termux debug arm64 v0.118.3, Termux:API debug v0.54.1, модель Silero `v5_6_ru.pt` (147 664 410 байт); sha256 проверяется у всех скачанных файлов.
 2. Установит Termux, Termux:API и готовый APK `apk/ozvuchit-termux.apk`.
 3. Запустит Termux для распаковки bootstrap.
-4. Скопирует `termux/*` и модель в `/data/data/com.termux/files/home/tts`.
-5. Внутри Termux установит `python`, `ffmpeg`, `libopenblas`, `python-numpy`, `termux-api`, `torch==2.15.0` (community wheel), `ru-normalizr==1.3.0` и зависимости; отключит сломанное на Android C-расширение `dawg` (останется pure-Python `dawg_python`).
+4. Скопирует скрипты Termux (`speak_share.py`, `share-speak.sh`) и модель в `/data/data/com.termux/files/home/tts`.
+5. Внутри Termux установит `python`, `libopenblas`, `python-numpy`, `termux-api`, `torch==2.15.0` (community wheel), `ru-normalizr==1.3.0` и зависимости; отключит сломанное на Android C-расширение `dawg` (останется pure-Python `dawg_python`).
 6. Пропишет `allow-external-apps = true` в `~/.termux/termux.properties`, перезапустит Termux, выдаст приложению разрешение `com.termux.permission.RUN_COMMAND`, добавит Termux в whitelist батареи.
+
+Для быстрого обновления без переустановки зависимостей и модели (только APK и скрипты Termux):
+
+```bash
+./setup.sh --update
+```
+
+Старый TTS-воркер при этом останавливается, чтобы новый запуск подхватил обновлённый `speak_share.py`.
 
 Если модель уже есть локально, можно не скачивать её:
 
@@ -49,10 +59,11 @@ SILERO_MODEL=/path/to/v5_6_ru.pt ./setup.sh
 
 - **Озвучить буфер обмена**: скопируй текст (например, в Telegram), нажми на главном экране ярлык **«Озвучить буфер»** → текст прочитан, в шторке появился плеер.
 - **Поделиться текстом**: выдели текст → «Поделиться» → **«Озвучить (Termux)»** (если приложение поддерживает системную шару текста).
+- **Настройки**: ярлык **«Настройки»** — выбор голоса и скорости воспроизведения (скорость применится к следующей озвучке).
 - **Стоп**: кнопка «Стоп» в уведомлении/плеере, либо ярлык **«Стоп озвучка»**.
 - **Пауза/продолжить**: кнопка в шторке, системные медиа-кнопки/наушники.
 - **Заново**: кнопка «Заново» в шторке — воспроизведение с начала.
-- **Сохранить в Opus**: кнопка «Сохранить файл» в шторке — собирает все чанки в один Opus и кладёт в «Загрузки» (`Download/ozvuchka_YYYYMMDD_HHMMSS.opus`, Android 10+). Если нажать её до окончания синтеза, сохранение стартует автоматически после готовности всего буфера.
+- **Сохранить в Opus**: кнопка «Сохранить файл» в шторке — собирает все чанки в один Opus и кладёт в «Загрузки» (`Download/ozvuchka_YYYYMMDD_HHMMSS.opus`, Android 10+). Если нажать её до окончания синтеза, сохранение стартует автоматически после готовности всего буфера. Сохранение идёт только через `OpusSaver` (MediaCodec), без ffmpeg.
 - После окончания воспроизведения уведомление остаётся с кнопками «Заново», «Сохранить файл» и «Стоп», чтобы можно было сохранить готовый текст.
 
 Пока первые ~5–10 секунд идёт загрузка модели и синтез первого чанка, уведомление показывает «Подготовка…» с кнопками «Сохранить файл» и «Стоп».
@@ -65,9 +76,6 @@ cd ~/tts
 # прочитать файл и воспроизвести (через Termux:API)
 ./share-speak.sh --voice aidar < article.txt
 
-# сохранить в файл без воспроизведения
-python3 speak_share.py article.txt --voice xenia --no-play --out out.wav
-
 # проверить нормализацию без синтеза
 python3 speak_share.py --dry-run --clipboard
 
@@ -75,7 +83,7 @@ python3 speak_share.py --dry-run --clipboard
 tail -n 30 ~/tts/speak.log
 ```
 
-Ключи `speak_share.py`: `--voice aidar|baya|kseniya|xenia|eugene`, `--pause`, `--out .wav|.opus|.mp3`, `--no-play`, `--dry-run`, `--clipboard`, `--android-url` (внутренний режим плеера приложения).
+Ключи `speak_share.py`: `--voice aidar|baya|kseniya|xenia|eugene`, `--pause`, `--dry-run`, `--clipboard`, `--android-url` (внутренний режим плеера приложения). Сохранение готового аудио — только из приложения («Сохранить файл» → Opus через `OpusSaver`).
 
 ## Как это работает
 
@@ -92,8 +100,8 @@ SpeakService (foreground, MediaSession, MediaPlayer, порт 127.0.0.1:38471)
 bash ~/tts/share-speak.sh  ← текст в stdin
         ▼
 speak_share.py
-   tts_prep.normalize() → ru-normalizr (если установлен) → чистка
-   нарезка на чанки 120–450 символов по предложениям
+   ru-normalizr → чистка текста → транслитерация латиницы
+   первый чанк — первое предложение (до 120 символов), дальше чанки 120–450 символов
    Silero v5_6_ru.pt (torch.package.PackageImporter) → WAV 48 кГц mono на каждый чанк
         │  HTTP POST http://127.0.0.1:38471/chunk?gen=N&seq=K
         ▼
@@ -106,8 +114,9 @@ SpeakService: очередь чанков → MediaPlayer + MediaSession + Media
 - Приложение не читает приватные файлы Termux и наоборот: обмен идёт по loopback-HTTP маленькими WAV-чанками (2–4 МБ), поэтому не нужны разрешения на общую память и нет упора в лимит одного огромного файла.
 - Модель загружается один раз в фоновом worker-процессе Termux и остаётся в памяти 20 минут после последнего запроса, затем процесс выгружается (таймаут можно изменить через `TTS_IDLE_SECONDS`).
 - Если Termux инициирует сам (ручной запуск из терминала), он играет через `termux-media-player` (Termux:API), без нашего плеера.
-- `ru-normalizr` подключается опционально: если пакета нет или он упал, `tts_prep` работает по-старому.
-- Тон всегда `c`, `rate`/`pitch` не используются.
+- `ru-normalizr` ставится через `install.sh`; если пакета нет или он упал на конкретном тексте, этот текст идёт в синтез без числовой нормализации.
+- Тон всегда `c`, `rate`/`pitch` не используются; синтез идёт на 48 кГц в 1 потоке CPU (замеры на Kirin 980: 1 поток стабильно ~0.8 с; 2/4/6/8 потоков без привязки к ядрам дают разброс до 1.2–1.3 с из-за попадания на little-ядра; 24 кГц ускорения не дало).
+- `speak.log` автоматически обрезается при размере >256 КБ (остаётся последние 64 КБ).
 
 ## Сборка APK
 
@@ -117,7 +126,9 @@ SpeakService: очередь чанков → MediaPlayer + MediaSession + Media
 ./build-apk.sh
 ```
 
-Скрипт скачает в `.build/` Temurin JDK 17, Android build-tools 34, `android.jar` (API 31 из Sable/android-platforms), скомпилирует `android-app/src/.../*.java`, соберёт dex, подпишет `android-app/debug.keystore` и положит результат в `apk/ozvuchit-termux.apk`. Ключ `debug.keystore` лежит в проекте — не теряй его, если хочешь обновлять установленное приложение без удаления (подпись должна совпадать).
+`build-apk.sh` работает только на Linux x86_64: он скачивает x64 JDK и Linux build-tools. На macOS используй готовый APK из `apk/` и `setup.sh`, а собирать APK нужно на Linux.
+
+Скрипт скачает в `.build/` Temurin JDK 17, Android build-tools 34, `android.jar` (API 31 из Sable/android-platforms), скомпилирует ресурсы `android-app/res/` и `android-app/src/.../*.java`, соберёт dex, подпишет `android-app/debug.keystore` и положит результат в `apk/ozvuchit-termux.apk`. Ключ `debug.keystore` лежит в проекте — не теряй его, если хочешь обновлять установленное приложение без удаления (подпись должна совпадать).
 
 После пересборки:
 
@@ -132,14 +143,17 @@ adb shell pm grant dev.kwtts.sharespeak com.termux.permission.RUN_COMMAND
 kw-silero-tts-android/
 ├── README.md
 ├── CREDITS.md
+├── fetch.sh                  # общие hash_file/fetch для setup.sh и build-apk.sh
 ├── setup.sh                  # развёртывание на телефоне через ADB (скачивает зависимости)
 ├── build-apk.sh              # сборка APK (JDK + build-tools + android.jar в .build/)
-├── apk/ozvuchit-termux.apk   # готовое приложение v1.4
+├── apk/ozvuchit-termux.apk   # готовое приложение v1.6
 ├── android-app/
 │   ├── AndroidManifest.xml
 │   ├── debug.keystore
+│   ├── res/                        # векторные иконки Material Symbols Rounded и adaptive icons
 │   └── src/dev/kwtts/sharespeak/
 │       ├── ShareActivity.java       # ACTION_SEND text/plain → SpeakService
+│       ├── SettingsActivity.java    # выбор голоса и скорости (SharedPreferences)
 │       ├── ClipboardActivity.java   # ярлык «Озвучить буфер»
 │       ├── StopActivity.java        # ярлык «Стоп озвучка»
 │       ├── SpeakBaseActivity.java   # проверка разрешения Termux
@@ -148,16 +162,14 @@ kw-silero-tts-android/
 └── termux/
     ├── install.sh            # apt/pip внутри Termux
     ├── share-speak.sh        # stdin → speak_share.py
-    ├── speak_share.py        # синтез Silero + отправка в плеер/сохранение/play
-    ├── tts_book.py           # загрузка модели Silero, подготовка/нарезка текста (используется speak_share)
-    └── tts_prep.py           # чистка текста + ru-normalizr (опционально) + числа
+    └── speak_share.py        # нормализация, нарезка, Silero-воркер, отправка чанков/play
 ```
 
 ## Зависимости и версии
 
 - Termux GitHub debug `v0.118.3` arm64-v8a (deb-сборка, `run-as` работает, что нужно для `setup.sh`).
 - Termux:API GitHub debug `v0.54.1` — **обязательно debug-сборка с GitHub**, совместимая по подписи с debug Termux; F-Droid Termux:API не встанет с GitHub Termux из-за `sharedUserId`.
-- Python из Termux `3.14.x`; `torch==2.15.0` (community wheel `cp314-android_24_arm64_v8a`); `numpy` из apt; `libopenblas`; `ffmpeg`; `ru-normalizr==1.3.0` + `pymorphy3`, `num2words`, `phonenumberslite`, `roman`, `eng-to-ipa`, `DAWG2`.
+- Python из Termux `3.14.x`; `torch==2.15.0` (community wheel `cp314-android_24_arm64_v8a`); `numpy` из apt; `libopenblas`; `ru-normalizr==1.3.0` + `pymorphy3`, `num2words`, `phonenumberslite`, `roman`, `eng-to-ipa`, `DAWG2`.
 - Модель: `v5_6_ru.pt`, 147 664 410 байт, sha256 `04cc9b1d08ce38bcaa9d02c488d80d3e6806d17f7eaa7c95982f36a3cbf50b2e`, URL `https://models.silero.ai/models/tts/ru/v5_6_ru.pt`.
 - Лицензии: см. [CREDITS.md](CREDITS.md). Silero v5_6_ru — **CC BY-NC-SA 4.0** (некоммерческое использование).
 
@@ -174,8 +186,8 @@ kw-silero-tts-android/
 
 ## Ограничения
 
-- Голос один (не многоголосая разметка книги); выбор голоса — вручную `--voice`.
+- Голос и скорость выбираются в ярлыке «Настройки»; скорость применяется к следующей озвучке (текущая доигрывает с прежней).
 - `ru-normalizr` 1.3.0 из PyPI имеет известные мелкие баги (`к одна треть`, `с сто восьмой`, чтение некоторых латинских слов/URL); исправления из C-порта `linux-tts` не портированы.
 - Модель `v5_6_ru.pt` и колесо Torch — сторонние артефакты; проверь лицензию Silero перед распространением и учитывай, что колесо собрано энтузиастом.
 - `ClipboardActivity` читает буфер только пока окно на переднем плане (ограничение Android 10+); поэтому и сделан ярлык, а не фоновый `termux-clipboard-get`.
-- Текст в шаре ограничен размером Intent (~1 МБ); длинные книги лучше запускать вручную через `share-speak.sh`/`speak_share.py`.
+- Текст в шаре ограничен размером Intent (~1 МБ); длинные тексты лучше запускать вручную через `share-speak.sh`/`speak_share.py`.

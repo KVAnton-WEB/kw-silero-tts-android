@@ -1,9 +1,10 @@
 #!/usr/bin/env python3
-"""Silero v5 TTS для Termux: один голос, чистый текст, опционально play/save.
+"""Silero v5 TTS для Termux: чистый текст, голос Silero, воспроизведение или стрим в приложение.
 
 Модель живёт в фоновом worker-процессе до 20 минут простоя (TTS_IDLE_SECONDS).
 """
 import argparse
+import errno
 import json
 import os
 import re
@@ -16,7 +17,10 @@ import sys
 import tempfile
 import time
 import traceback
+import unicodedata
+import urllib.error
 import urllib.request
+import warnings
 import wave
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -24,12 +28,268 @@ if HERE not in sys.path:
     sys.path.insert(0, HERE)
 
 import numpy as np
-import tts_book as tb
 
 SPEAKERS = ["aidar", "baya", "kseniya", "xenia", "eugene"]
 SOCK_PATH = os.path.join(HERE, ".speak.sock")
 LOCK_PATH = os.path.join(HERE, ".speak.lock")
+MODEL_PATH = os.path.join(HERE, "v5_6_ru.pt")
 DEFAULT_IDLE = 20 * 60
+SR = 48000
+TORCH_THREADS = 1
+MAX_CHARS = 600
+STREAM_MIN_CHARS = 120
+STREAM_MAX_CHARS = 450
+STREAM_FIRST_CHARS = 120
+LOG_MAX_BYTES = 256 * 1024
+LOG_KEEP_BYTES = 64 * 1024
+
+_LATIN_SPECIAL = {"ß": "ss", "ø": "o", "Ø": "O", "æ": "ae", "Æ": "AE", "œ": "oe", "Œ": "OE"}
+_CYR_EQUIV = {"a": "а", "e": "е", "i": "и", "o": "о", "u": "у", "y": "ы",
+              "c": "с", "p": "р", "x": "х", "k": "к", "m": "м", "t": "т"}
+_CYR = {"А": "а", "Б": "бэ", "В": "вэ", "Г": "гэ", "Д": "дэ", "Е": "э", "Ж": "жэ",
+        "З": "зэ", "И": "и", "Й": "и краткое", "К": "кэ", "Л": "эл", "М": "эм",
+        "Н": "эн", "О": "о", "П": "пэ", "Р": "эр", "С": "эс", "Т": "тэ", "У": "у",
+        "Ф": "эф", "Х": "ха", "Ц": "цэ", "Ч": "чэ", "Ш": "ша", "Щ": "ща",
+        "Ъ": "твёрдый знак", "Ы": "ы", "Ь": "мягкий знак", "Э": "э", "Ю": "ю", "Я": "я"}
+_CLEAN = {"\u00ad": "", "\u00a0": " ", "\u2007": " ", "\u202f": " ", "\u2009": " ",
+          "\u200b": "", "\u2060": "", "\u2026": "...",
+          "\u2010": "-", "\u2011": "-", "\u2043": "-", "\u2212": "-"}
+_CAPS_RE = re.compile(r"\b[А-ЯЁ]{2,}\b")
+_RN = None
+_RN_TRIED = False
+
+LATIN_RULES = [
+    ("shch", "щ"), ("sch", "щ"), ("llu", "ллю"), ("sh", "ш"), ("ch", "ч"),
+    ("zh", "ж"), ("kh", "х"), ("ts", "ц"), ("ya", "я"), ("yu", "ю"),
+    ("yo", "ё"), ("ye", "е"), ("qu", "кв"), ("ph", "ф"), ("th", "т"),
+    ("ck", "к"), ("oo", "у"), ("ee", "и"), ("ue", "уэ"), ("ou", "ау"),
+]
+LATIN_LETTERS = {
+    "a": "а", "b": "б", "c": "к", "d": "д", "e": "е", "f": "ф", "g": "г",
+    "h": "х", "i": "и", "j": "дж", "k": "к", "l": "л", "m": "м", "n": "н",
+    "o": "о", "p": "п", "q": "к", "r": "р", "s": "с", "t": "т", "u": "у",
+    "v": "в", "w": "в", "x": "кс", "y": "и", "z": "з",
+}
+
+
+def _strip_latin_accents(text):
+    out = []
+    for i, ch in enumerate(text):
+        if ord(ch) > 127 and ch.isalpha():
+            if ch in _LATIN_SPECIAL:
+                out.append(_LATIN_SPECIAL[ch])
+                continue
+            try:
+                name = unicodedata.name(ch)
+            except ValueError:
+                name = ""
+            if name.startswith("LATIN"):
+                base = "".join(c for c in unicodedata.normalize("NFKD", ch)
+                               if not unicodedata.combining(c))
+                if base and base.isascii():
+                    near_cyr = ((i > 0 and "\u0400" <= text[i - 1] <= "\u04ff")
+                                or (i + 1 < len(text) and "\u0400" <= text[i + 1] <= "\u04ff"))
+                    out.append(_CYR_EQUIV[base] if near_cyr and base in _CYR_EQUIV else base)
+                    continue
+        out.append(ch)
+    return "".join(out)
+
+
+def _normalize_text(text):
+    global _RN, _RN_TRIED
+    if not _RN_TRIED:
+        _RN_TRIED = True
+        try:
+            with warnings.catch_warnings():
+                warnings.simplefilter("ignore", SyntaxWarning)
+                warnings.simplefilter("ignore", DeprecationWarning)
+                from ru_normalizr import Normalizer, NormalizeOptions
+                _RN = Normalizer(NormalizeOptions.tts())
+                _RN.normalize("1")
+        except Exception:
+            _RN = None
+    if _RN is None or not text.strip():
+        return text
+    try:
+        return _RN.normalize(text)
+    except Exception:
+        return text
+
+
+def _clean_text(text):
+    for bad, good in _CLEAN.items():
+        text = text.replace(bad, good)
+    text = re.sub(r"[ \t]{2,}", " ", text)
+
+    def caps(m):
+        w = m.group(0)
+        if len(w) <= 3:
+            return " ".join(_CYR.get(c, c) for c in w)
+        return w.capitalize()
+
+    text = _CAPS_RE.sub(caps, text)
+    return re.sub(r"(?<=[а-яё])(?=-)(?=[а-яё])", " ", text)
+
+
+def transliterate_latin(text):
+    def word(w):
+        low = w.lower()
+        out, i = "", 0
+        while i < len(low):
+            for src, dst in LATIN_RULES:
+                if low.startswith(src, i):
+                    out += dst
+                    i += len(src)
+                    break
+            else:
+                out += LATIN_LETTERS.get(low[i], low[i])
+                i += 1
+        if w.isupper() and len(w) > 1:
+            return out.upper()
+        return out[:1].upper() + out[1:] if w[:1].isupper() else out
+
+    return re.sub(r"[A-Za-z]+(?:[-'][A-Za-z]+)*",
+                  lambda m: "-".join(word(p) for p in m.group(0).split("-")), text)
+
+
+def prepare_text(text):
+    return transliterate_latin(_clean_text(_normalize_text(_strip_latin_accents(text))))
+
+
+def paragraphs_of(text):
+    return [p.strip() for p in re.split(r"\n\s*\n|\n", text) if p.strip()]
+
+
+def split_sentences(paragraph):
+    parts = re.split(r"(?<=[.!?…])\s+", paragraph.strip())
+    return [p.strip() for p in parts if p.strip()]
+
+
+def split_long(sentence, limit=MAX_CHARS):
+    if len(sentence) <= limit:
+        return [sentence]
+    out, start = [], 0
+    while start < len(sentence):
+        end = min(start + limit, len(sentence))
+        if end < len(sentence):
+            cut = max(sentence.rfind(" ", start, end), sentence.rfind(",", start, end) + 1)
+            if cut > start:
+                end = cut
+        out.append(sentence[start:end].strip())
+        start = end
+    return [p for p in out if p]
+
+
+def split_paragraph_chunks(para, limit=MAX_CHARS):
+    sentences = []
+    for s in split_sentences(para):
+        sentences.extend(split_long(s, limit))
+    chunks, cur = [], ""
+    for s in sentences:
+        if cur and len(cur) + 1 + len(s) > limit:
+            chunks.append(cur)
+            cur = s
+        else:
+            cur = f"{cur} {s}".strip()
+    if cur:
+        chunks.append(cur)
+    return chunks
+
+
+def split_stream_chunks(paragraphs, min_chars=STREAM_MIN_CHARS,
+                        max_chars=STREAM_MAX_CHARS,
+                        mid_pause=0.25, para_pause=0.35):
+    if min_chars <= 0 or max_chars < min_chars:
+        raise ValueError("нужно 0 < min_chars <= max_chars")
+    paras = [p.strip() for p in paragraphs if p and p.strip()]
+    if not paras:
+        return []
+    total = sum(len(p) for p in paras) + len(paras) - 1
+    first_limit = min(max_chars, STREAM_FIRST_CHARS)
+    first_chunk = None
+    if total > first_limit:
+        first_para = paras[0]
+        sentences = split_sentences(first_para)
+        first = sentences[0]
+        rest_sentences = sentences[1:]
+        if len(first) > first_limit:
+            pieces = split_long(first, first_limit)
+            first = pieces[0]
+            rest_sentences = pieces[1:] + rest_sentences
+        rest_para = " ".join(rest_sentences).strip()
+        if rest_para:
+            pause = mid_pause
+        elif len(paras) > 1:
+            pause = para_pause
+        else:
+            pause = 0.0
+        first_chunk = [{"text": first, "pause": pause}]
+        paras = ([rest_para] if rest_para else []) + paras[1:]
+    parts = []
+    for pi, para in enumerate(paras):
+        sub = split_paragraph_chunks(para, max_chars)
+        for ci, text in enumerate(sub):
+            if ci < len(sub) - 1:
+                pause = mid_pause
+            elif pi < len(paras) - 1:
+                pause = para_pause
+            else:
+                pause = 0.0
+            parts.append({"text": text, "pause": pause})
+    chunks, cur, cur_len = [], [], 0
+    for part in parts:
+        text = part["text"].strip()
+        if not text:
+            continue
+        add = len(text) + (1 if cur else 0)
+        if cur and cur_len + add > max_chars:
+            chunks.append(cur)
+            cur, cur_len = [], 0
+            add = len(text)
+        cur.append({"text": text, "pause": part["pause"]})
+        cur_len += add
+        if cur_len >= min_chars:
+            chunks.append(cur)
+            cur, cur_len = [], 0
+    if cur:
+        chunks.append(cur)
+    if first_chunk:
+        chunks.insert(0, first_chunk)
+    return chunks
+
+
+def make_ssml(text):
+    s = text.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
+    s = re.sub(r"(…|\.\.\.)(?=\s+\S)", r'\1<break time="300ms"/> ', s)
+    s = re.sub(r"\s+—\s+(?=\S)", ' — <break time="150ms"/> ', s)
+    return f"<speak>{s}</speak>"
+
+
+def write_silence(wav, seconds):
+    if seconds > 0:
+        frames = int(SR * seconds)
+        wav.writeframes(np.zeros(frames, dtype="<i2").tobytes())
+        return frames
+    return 0
+
+
+def load_model():
+    import torch  # noqa: PLC0415
+    model = torch.package.PackageImporter(MODEL_PATH).load_pickle("tts_models", "model")
+    model.to(torch.device("cpu"))
+    torch.set_num_threads(TORCH_THREADS)
+    return model
+
+
+def _android_gone(exc):
+    if isinstance(exc, urllib.error.HTTPError):
+        return exc.code in (400, 409)
+    reason = getattr(exc, "reason", exc)
+    if isinstance(reason, (ConnectionRefusedError, ConnectionResetError, BrokenPipeError)):
+        return True
+    return getattr(reason, "errno", None) in (
+        errno.ECONNREFUSED, errno.ECONNRESET, errno.EPIPE
+    )
 
 
 class Cancelled(Exception):
@@ -72,18 +332,18 @@ def read_text(args):
 
 
 def synth_wav(text, model, voice, out_wav, pause, on_chunk=None):
-    paras = [p for p in tb.paragraphs_of(text) if p.strip()]
+    paras = [p for p in paragraphs_of(text) if p.strip()]
     if not paras:
         raise ValueError("пустой текст после чистки")
     total = 0
     with wave.open(out_wav, "wb") as wav:
         wav.setnchannels(1)
         wav.setsampwidth(2)
-        wav.setframerate(tb.SR)
+        wav.setframerate(SR)
         for pi, para in enumerate(paras):
             if on_chunk:
                 on_chunk()
-            chunks = tb.split_paragraph_chunks(tb.prepare_text(para))
+            chunks = split_paragraph_chunks(prepare_text(para))
             for ci, chunk in enumerate(chunks):
                 if on_chunk:
                     on_chunk()
@@ -93,21 +353,10 @@ def synth_wav(text, model, voice, out_wav, pause, on_chunk=None):
                 wav.writeframes((arr * 32767).astype("<i2").tobytes())
                 total += len(arr)
                 if ci < len(chunks) - 1:
-                    tb.write_silence(wav, 0.25)
+                    total += write_silence(wav, 0.25)
                 if pi < len(paras) - 1 and ci == len(chunks) - 1:
-                    tb.write_silence(wav, pause)
-    return total / tb.SR
-
-
-def encode(src_wav, dst, fmt):
-    tmp = dst + ".tmp." + fmt
-    if fmt == "mp3":
-        codec = ["-ar", "44100", "-c:a", "libmp3lame", "-b:a", "160k"]
-    else:
-        codec = ["-c:a", "libopus", "-b:a", "48k", "-vbr", "on"]
-    subprocess.run(["ffmpeg", "-y", "-loglevel", "error", "-i", src_wav, "-ac", "1"]
-                   + codec + [tmp], check=True)
-    os.replace(tmp, dst)
+                    total += write_silence(wav, pause)
+    return total / SR
 
 
 def post_status(audio_url, endpoint, timeout=5):
@@ -115,22 +364,6 @@ def post_status(audio_url, endpoint, timeout=5):
     req = urllib.request.Request(url, data=b"", method="POST")
     with urllib.request.urlopen(req, timeout=timeout) as r:
         r.read()
-
-
-def send_audio(audio_url, path, timeout=120):
-    try:
-        with open(path, "rb") as f:
-            data = f.read()
-        req = urllib.request.Request(audio_url, data=data,
-                                     headers={"Content-Type": "audio/wav"})
-        with urllib.request.urlopen(req, timeout=timeout) as r:
-            r.read()
-    except Exception as e:
-        try:
-            post_status(audio_url, "error")
-        except Exception:
-            pass
-        raise AudioPostError(str(e)) from e
 
 
 def send_chunk(audio_url, path, seq, timeout=120):
@@ -142,7 +375,11 @@ def send_chunk(audio_url, path, seq, timeout=120):
                                      headers={"Content-Type": "audio/wav"})
         with urllib.request.urlopen(req, timeout=timeout) as r:
             r.read()
+    except Cancelled:
+        raise
     except Exception as e:
+        if _android_gone(e):
+            raise Cancelled() from e
         try:
             post_status(audio_url, "error")
         except Exception:
@@ -174,14 +411,14 @@ def synth_text(model, text, voice, on_tick=None):
         return None
     if on_tick:
         on_tick()
-    for kwargs in ({"ssml_text": tb.make_ssml(text)}, {"text": text}):
+    for kwargs in ({"ssml_text": make_ssml(text)}, {"text": text}):
         try:
-            audio = model.apply_tts(speaker=voice, sample_rate=tb.SR, **kwargs)
+            audio = model.apply_tts(speaker=voice, sample_rate=SR, **kwargs)
             arr = _to_numpy(audio)
             return arr if len(arr) else None
         except Exception:
             traceback.print_exc()
-    sentences = tb.split_sentences(text)
+    sentences = split_sentences(text)
     if len(sentences) > 1:
         arrays = []
         for sentence in sentences:
@@ -200,7 +437,7 @@ def synth_chunk_wav(model, voice, parts, out_path, on_tick=None):
     with wave.open(out_path, "wb") as wav:
         wav.setnchannels(1)
         wav.setsampwidth(2)
-        wav.setframerate(tb.SR)
+        wav.setframerate(SR)
         for part in parts:
             arr = synth_text(model, part.get("text", ""), voice, on_tick=on_tick)
             if arr is not None and len(arr):
@@ -208,20 +445,17 @@ def synth_chunk_wav(model, voice, parts, out_path, on_tick=None):
                 total_frames += len(arr)
                 produced = True
             pause = float(part.get("pause") or 0)
-            if pause > 0:
-                tb.write_silence(wav, pause)
-                total_frames += int(tb.SR * pause)
-    return (total_frames / tb.SR) if produced else 0.0
+            total_frames += write_silence(wav, pause)
+    return (total_frames / SR) if produced else 0.0
 
 
 def stream_to_android(text, model, voice, audio_url, pause=0.35,
-                      min_chars=tb.STREAM_MIN_CHARS,
-                      max_chars=tb.STREAM_MAX_CHARS, on_tick=None,
-                      on_chunk_wav=None):
-    paras = [tb.prepare_text(p) for p in tb.paragraphs_of(text) if p.strip()]
+                      min_chars=STREAM_MIN_CHARS,
+                      max_chars=STREAM_MAX_CHARS, on_tick=None):
+    paras = [prepare_text(p) for p in paragraphs_of(text) if p.strip()]
     if not paras:
         raise ValueError("пустой текст после чистки")
-    chunks = tb.split_stream_chunks(
+    chunks = split_stream_chunks(
         paras, min_chars=min_chars, max_chars=max_chars,
         mid_pause=0.25, para_pause=pause,
     )
@@ -238,14 +472,17 @@ def stream_to_android(text, model, voice, audio_url, pause=0.35,
             duration = synth_chunk_wav(model, voice, parts, tmp_chunk, on_tick=on_tick)
             if duration <= 0:
                 continue
-            if on_chunk_wav:
-                on_chunk_wav(tmp_chunk)
             send_chunk(audio_url, tmp_chunk, sent)
             sent += 1
             total += duration
         if sent == 0:
             raise RuntimeError("не удалось синтезировать текст")
-        post_status(audio_url, "done")
+        try:
+            post_status(audio_url, "done")
+        except Exception as e:
+            if _android_gone(e):
+                raise Cancelled() from e
+            raise
         return {"duration": total, "chunks": sent}
     finally:
         if os.path.exists(tmp_chunk):
@@ -314,15 +551,25 @@ def _try_connect(timeout=0.5):
         return None
 
 
+def _trim_log(log_path):
+    try:
+        if os.path.getsize(log_path) <= LOG_MAX_BYTES:
+            return
+        with open(log_path, "rb") as f:
+            f.seek(-LOG_KEEP_BYTES, os.SEEK_END)
+            data = f.read()
+        with open(log_path, "wb") as f:
+            f.write(data)
+    except OSError:
+        pass
+
+
 def _ensure_daemon():
     s = _try_connect()
     if s:
         return s
-    try:
-        os.unlink(SOCK_PATH)
-    except FileNotFoundError:
-        pass
     log_path = os.path.join(HERE, "speak.log")
+    _trim_log(log_path)
     with open(log_path, "a") as log:
         subprocess.Popen(
             [sys.executable, os.path.abspath(__file__), "--serve"],
@@ -382,12 +629,8 @@ def process_job(req, state, listener, conn, pending):
     text = req.get("text") or ""
     voice = req.get("voice") or "xenia"
     pause = float(req.get("pause", 0.35))
-    out = req.get("out") or ""
-    fmt = req.get("fmt") or ""
-    no_play = bool(req.get("no_play"))
-    need_wake = not no_play or bool(android_url)
     wake = shutil.which("termux-wake-lock")
-    if wake and need_wake:
+    if wake:
         subprocess.run([wake], check=False, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     last_hb = [0.0]
 
@@ -396,8 +639,9 @@ def process_job(req, state, listener, conn, pending):
         if android_url and now - last_hb[0] >= 20:
             try:
                 post_status(android_url, "alive", timeout=2)
-            except Exception:
-                pass
+            except Exception as e:
+                if _android_gone(e):
+                    raise Cancelled() from e
             last_hb[0] = time.monotonic()
         _poll_job(listener, conn, pending)
 
@@ -405,71 +649,23 @@ def process_job(req, state, listener, conn, pending):
         if android_url:
             try:
                 post_status(android_url, "alive", timeout=2)
-            except Exception:
-                pass
+            except Exception as e:
+                if _android_gone(e):
+                    raise Cancelled() from e
             last_hb[0] = time.monotonic()
         if state["model"] is None:
-            state["model"] = tb.load_model()
+            state["model"] = load_model()
         if android_url:
-            master = None
-            master_wav = None
-
-            def append_master(chunk_path):
-                nonlocal master_wav
-                if master is None:
-                    return
-                if master_wav is None:
-                    fd2, master_path = tempfile.mkstemp(prefix=".master_", suffix=".wav", dir=HERE)
-                    os.close(fd2)
-                    master["path"] = master_path
-                    master_wav = wave.open(master_path, "wb")
-                    master_wav.setnchannels(1)
-                    master_wav.setsampwidth(2)
-                    master_wav.setframerate(tb.SR)
-                with wave.open(chunk_path, "rb") as r:
-                    master_wav.writeframes(r.readframes(r.getnframes()))
-
-            if out:
-                master = {}
-            try:
-                result = stream_to_android(
-                    text, state["model"], voice, android_url, pause=pause,
-                    on_tick=tick, on_chunk_wav=append_master if out else None,
-                )
-                if out and master and master_wav is not None:
-                    master_wav.close()
-                    master_wav = None
-                    parent = os.path.dirname(os.path.abspath(out))
-                    if parent:
-                        os.makedirs(parent, exist_ok=True)
-                    if fmt == "wav":
-                        shutil.copyfile(master["path"], out)
-                    else:
-                        encode(master["path"], out, fmt)
-                return result
-            finally:
-                if master_wav is not None:
-                    try:
-                        master_wav.close()
-                    except Exception:
-                        pass
-                if master and os.path.exists(master.get("path", "")):
-                    os.remove(master["path"])
+            return stream_to_android(
+                text, state["model"], voice, android_url, pause=pause,
+                on_tick=tick,
+            )
         fd, tmp_wav = tempfile.mkstemp(prefix=".speak_", suffix=".wav", dir=HERE)
         os.close(fd)
         try:
             tick()
             duration = synth_wav(text, state["model"], voice, tmp_wav, pause, on_chunk=tick)
-            if out:
-                parent = os.path.dirname(os.path.abspath(out))
-                if parent:
-                    os.makedirs(parent, exist_ok=True)
-                if fmt == "wav":
-                    shutil.copyfile(tmp_wav, out)
-                else:
-                    encode(tmp_wav, out, fmt)
-            if not no_play:
-                play_wav(tmp_wav, duration, on_tick=tick)
+            play_wav(tmp_wav, duration, on_tick=tick)
             return {"duration": duration}
         finally:
             if os.path.exists(tmp_wav):
@@ -477,18 +673,20 @@ def process_job(req, state, listener, conn, pending):
     except Cancelled:
         raise
     except BaseException as e:
-        if isinstance(e, SystemExit) and e.code == 143:
+        if isinstance(e, SystemExit) and e.code in (0, 143):
+            raise
+        traceback.print_exc()
+        if isinstance(e, AudioPostError):
             raise
         notify(f"TTS ошибка: {e}")
-        traceback.print_exc()
-        if android_url and not isinstance(e, AudioPostError):
+        if android_url:
             try:
                 post_status(android_url, "error")
             except Exception:
                 pass
         raise
     finally:
-        if wake and need_wake:
+        if wake:
             unlock = os.path.join(os.path.dirname(wake), "termux-wake-unlock")
             if os.path.exists(unlock):
                 subprocess.run([unlock], check=False, stdout=subprocess.DEVNULL,
@@ -542,7 +740,7 @@ def serve():
             except Cancelled:
                 resp = {"ok": False, "cancelled": True}
             except BaseException as e:
-                if isinstance(e, SystemExit) and e.code == 0:
+                if isinstance(e, SystemExit) and e.code in (0, 143):
                     raise
                 resp = {"ok": False, "error": str(e),
                         "reported": bool(req.get("android_url"))}
@@ -573,43 +771,23 @@ def main():
         raise SystemExit(143)
 
     signal.signal(signal.SIGTERM, stop)
-    ap = argparse.ArgumentParser(description="Silero v5 TTS (Termux, один голос)")
+    ap = argparse.ArgumentParser(description="Silero v5 TTS (Termux)")
     ap.add_argument("file", nargs="?", help="txt-файл с текстом")
     ap.add_argument("--clipboard", action="store_true", help="взять текст из буфера (Termux:API)")
     ap.add_argument("--voice", choices=SPEAKERS, default="xenia", help="голос (по умолчанию xenia)")
     ap.add_argument("--pause", type=float, default=0.35, help="пауза между абзацами, сек")
-    ap.add_argument("--out", default="", help="сохранить в файл (.wav/.opus/.mp3)")
-    ap.add_argument("--no-play", action="store_true", help="не воспроизводить")
     ap.add_argument("--android-url", default="", help="отправить WAV POST-ом (плеер приложения)")
     ap.add_argument("--dry-run", action="store_true", help="показать нормализованный текст")
     args = ap.parse_args()
 
     text = read_text(args)
-    paras = [p.strip() for p in tb.paragraphs_of(text) if p.strip()]
+    paras = [p.strip() for p in paragraphs_of(text) if p.strip()]
     if not paras:
         sys.exit("пустой текст")
 
     if args.dry_run:
-        print("\n\n".join(tb.prepare_text(p) for p in paras))
+        print("\n\n".join(prepare_text(p) for p in paras))
         return
-
-    out = os.path.abspath(os.path.expanduser(args.out)) if args.out else ""
-    fmt = ""
-    if out:
-        ext = os.path.splitext(out)[1].lower()
-        if ext == ".wav":
-            fmt = "wav"
-        elif ext in (".opus", ".ogg"):
-            fmt = "opus"
-        elif ext == ".mp3":
-            fmt = "mp3"
-        else:
-            sys.exit("--out должен быть .wav, .opus или .mp3")
-        parent = os.path.dirname(out)
-        if parent:
-            os.makedirs(parent, exist_ok=True)
-    if args.no_play and not out and not args.android_url:
-        sys.exit("с --no-play укажи --out")
 
     if args.android_url:
         try:
@@ -621,9 +799,6 @@ def main():
         "text": "\n\n".join(paras),
         "voice": args.voice,
         "pause": args.pause,
-        "out": out,
-        "fmt": fmt,
-        "no_play": args.no_play,
         "android_url": args.android_url,
     }
     try:
